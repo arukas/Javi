@@ -83,7 +83,8 @@ from apps.registry import (  # noqa: E402  按前台 App 分发（各支持平�
     is_app_enabled,
 )
 import judge  # noqa: E402  (model_cached / model_disk_usage: the #38 onboarding + settings)
-from judge import LowMemoryError, ModelNotDownloadedError, make_judge  # noqa: E402
+from judge import (CloudJudgeError, LowMemoryError, ModelNotDownloadedError,  # noqa: E402
+                   make_judge)
 from generate import BUILTIN_SOURCE, Generator, load_credentials  # noqa: E402
 import styles  # noqa: E402
 import fill  # noqa: E402
@@ -2455,6 +2456,12 @@ class HudController(NSObject):
                 # the generic formatting below truncates at 40 chars and would cut the
                 # "TYPESAFE_API_KEY" line in half — README promises the hint.
                 _log(f"判断被拒 {type(e).__name__}")
+                self._push("applyError:", str(e))
+            except CloudJudgeError as e:
+                # Cloud failed AND the local fallback refused: the two halves are logged
+                # separately (the panel only has one clipped line) so the log alone says
+                # which side to fix. Retry is automatic, hence "稍后自动重试" in the text.
+                _log(f"判断失败 云端 {e.cloud_detail} · 本地 {e.local_detail}")
                 self._push("applyError:", str(e))
             except Exception as e:
                 _log(f"判断失败 {type(e).__name__}")

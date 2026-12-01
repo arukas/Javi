@@ -76,6 +76,26 @@ class ModelNotDownloadedError(RuntimeError):
     """
 
 
+class CloudJudgeError(RuntimeError):
+    """The cloud judge failed AND the local fallback could not take over.
+
+    This is the one case neither guard explains on its own: the local refusal text
+    ("配置 TYPESAFE_API_KEY 走云端判断") is actively misleading when a key IS configured —
+    the user's problem is the cloud call, not a missing key. So the cloud failure leads
+    the message and the local refusal is only context.
+
+    Kept short on purpose: the panel renders the status row as a single clipped line.
+    """
+
+    def __init__(self, cloud_detail: str, local_detail: str):
+        self.cloud_detail = cloud_detail
+        self.local_detail = local_detail
+        # The status row is ONE clipped 14pt line (PANEL_W-40 wide), so the cloud reason
+        # leads and the local half stays short: the actionable fact is "cloud failed,
+        # retrying", not the guard's lecture about a key that is already configured.
+        super().__init__(f"云端判断失败（{cloud_detail or '未知错误'}）· 本地不可用，稍后重试")
+
+
 def model_cache_dir(repo: str = "Mapika/decider-2b") -> str:
     """The model's HF cache root, following huggingface_hub's resolution order
     (HF_HUB_CACHE > HF_HOME/hub > ~/.cache/huggingface/hub) without importing the hub:
@@ -535,9 +555,21 @@ class FallbackJudge:
     """Prefer the official Jev API; drop to the local model if it fails.
 
     A judgment layer that dies because a key expired or a gateway hiccuped would take the
-    whole panel down, so the first failure switches permanently to the local model and the
-    verdict carries which backend produced it.
+    whole panel down, so a failure switches to the local model and the verdict carries
+    which backend produced it.
+
+    The switch is a cooldown, not a latch (#local-fallback). It used to be permanent for
+    the life of the process: one transient cloud error at 09:45 left the app on a local
+    model that could never load, so every message for the rest of the day reported the
+    local guard's "配置 TYPESAFE_API_KEY 走云端判断" — while a key WAS configured and the
+    cloud endpoint was answering in ~0.4 s. Retrying the cloud after RETRY_AFTER seconds
+    is what makes a one-off network blip cost one message instead of a whole session.
     """
+
+    # Long enough that a genuinely dead endpoint is not hammered once per message (the
+    # panel analyses a burst every few seconds), short enough that a transient blip is
+    # over before the user notices. A local forward costs ~1 s, so paying one is fine.
+    RETRY_AFTER = 30.0
 
     def __init__(self):
         import judge_jev
@@ -545,6 +577,7 @@ class FallbackJudge:
         self.local = None
         self.fell_back = False
         self.reason = ""
+        self._retry_at = 0.0
 
     @property
     def load_status(self):
@@ -568,25 +601,51 @@ class FallbackJudge:
             self.local = Judge()
         return self.local
 
+    def _cloud_due(self) -> bool:
+        """True when the primary may be tried again (never after a permanent refusal)."""
+        return not self.fell_back or time.monotonic() >= self._retry_at
+
+    def _note_failure(self, exc: Exception) -> None:
+        self.fell_back = True
+        self.reason = type(exc).__name__
+        self._retry_at = time.monotonic() + self.RETRY_AFTER
+
+    def _local_or_raise(self, method: str, *args, **kwargs):
+        """Run the local backend, translating its refusal into one honest message.
+
+        The local guards explain themselves as "配 key 走云端" — right when there is no
+        key, actively wrong when the key is fine and the cloud call is what failed. In
+        that case the cloud failure is the real story and must lead.
+        """
+        local = self._fallback()
+        try:
+            return getattr(local, method)(*args, **kwargs)
+        except (LowMemoryError, ModelNotDownloadedError) as e:
+            raise CloudJudgeError(self.reason, str(e)) from e
+
     def judge(self, message: str, context: str | None = None) -> dict:
-        if not self.fell_back:
+        if self._cloud_due():
             try:
-                return self.primary.judge(message, context)
+                out = self.primary.judge(message, context)
+                self.fell_back = False        # recovered: stop paying for the local path
+                self.reason = ""
+                return out
             except Exception as e:
-                self.fell_back = True
-                self.reason = type(e).__name__
-        out = self._fallback().judge(message, context)
+                self._note_failure(e)
+        out = self._local_or_raise("judge", message, context=context)
         out["backend"] = f"local (Jev 不可用: {self.reason})"
         return out
 
     def rank_candidates(self, message: str, intent: str, candidates: list[str], context: str | None = None) -> list[dict]:
-        if not self.fell_back:
+        if self._cloud_due():
             try:
-                return self.primary.rank_candidates(message, intent, candidates, context)
+                out = self.primary.rank_candidates(message, intent, candidates, context)
+                self.fell_back = False
+                self.reason = ""
+                return out
             except Exception as e:
-                self.fell_back = True
-                self.reason = type(e).__name__
-        return self._fallback().rank_candidates(message, intent, candidates, context)
+                self._note_failure(e)
+        return self._local_or_raise("rank_candidates", message, intent, candidates, context=context)
 
     def warm(self) -> None:
         return None
