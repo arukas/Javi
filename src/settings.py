@@ -10,6 +10,7 @@ import objc
 from Foundation import NSObject, NSMakeRect
 
 import builtin
+from chat_context import HISTORY_LIMIT
 from generate import EXTRA_BODY_PRESETS, default_extra_params, resolve_extra_params
 import judge
 import styles
@@ -220,7 +221,7 @@ class SettingsController(NSObject):
         panel.addSubview_(group)
         title = self.label(panel, "记录聊天历史", 26, 306, 490, 20, 13)
         title.setFont_(A.NSFont.boldSystemFontOfSize_(13))
-        self.label(panel, "每个会话保留最近 100 条，关闭后保留已有记录", 26, 287, 530, 18, 11, PALETTE["muted"])
+        self.label(panel, f"每个会话保留最近 {HISTORY_LIMIT} 条，关闭后保留已有记录", 26, 287, 530, 18, 11, PALETTE["muted"])
         self.history_switch = A.NSSwitch.alloc().initWithFrame_(NSMakeRect(610, 294, 46, 28))
         self.history_switch.setAccessibilityLabel_("记录聊天历史")
         self.history_switch.setTarget_(self)
@@ -261,28 +262,12 @@ class SettingsController(NSObject):
         self.context_picker.setTarget_(self)
         self.context_picker.setAction_("selectContext:")
         panel.addSubview_(self.context_picker)
-        scroll = A.NSScrollView.alloc().initWithFrame_(NSMakeRect(18, 34, 650, 146))
-        scroll.setHasVerticalScroller_(True)
-        scroll.setBorderType_(A.NSNoBorder)
-        scroll.setWantsLayer_(True)
-        scroll.layer().setCornerRadius_(ui_style.RADIUS_FIELD)
-        scroll.layer().setBorderColor_(PALETTE["edge"].CGColor())
-        scroll.layer().setBorderWidth_(0.75)
-        scroll.layer().setMasksToBounds_(True)
-        self.background_editor = A.NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, 630, 146))
-        self.background_editor.setRichText_(False)
-        self.background_editor.setFont_(A.NSFont.systemFontOfSize_(12))
-        self.background_editor.setTextColor_(PALETTE["text"])
-        self.background_editor.setBackgroundColor_(PALETTE["field"])
-        self.background_editor.setTextContainerInset_((10, 8))
-        self.background_editor.setAccessibilityLabel_("所选会话背景，可输入多行，清空后保存可删除背景")
-        self.background_editor.setToolTip_("例如：AAA 是群主，BBB 是公司老板。背景不占消息条数；清空后保存可删除背景。")
-        self.background_editor.setDelegate_(self)
+        self.background_editor = self.multiline_editor(
+            panel, 146, "所选会话背景，可输入多行，清空后保存可删除背景",
+            "例如：AAA 是群主，BBB 是公司老板。背景不占消息条数；清空后保存可删除背景。")
         self.context_title = ""
         self.background_initial = {}
         self.background_drafts = {}
-        scroll.setDocumentView_(self.background_editor)
-        panel.addSubview_(scroll)
         self.label(panel, "记录在本机保存，推理时发送给所选模型服务。", 18, 5, 500, 18, 10, PALETTE["muted"])
         self.history_menu = A.NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(546, 0, 126, 28), True)
         self.history_menu.setFont_(A.NSFont.systemFontOfSize_(11))
@@ -341,25 +326,9 @@ class SettingsController(NSObject):
         self.tone_add_btn = self.button(panel, "新增话术…", "addCustomTone:", 578, 205, 90)
         self.controls.extend((self.tone_reset_btn, self.tone_add_btn))
 
-        scroll = A.NSScrollView.alloc().initWithFrame_(NSMakeRect(18, 34, 650, 162))
-        scroll.setHasVerticalScroller_(True)
-        scroll.setBorderType_(A.NSNoBorder)
-        scroll.setWantsLayer_(True)
-        scroll.layer().setCornerRadius_(ui_style.RADIUS_FIELD)
-        scroll.layer().setBorderColor_(PALETTE["edge"].CGColor())
-        scroll.layer().setBorderWidth_(0.75)
-        scroll.layer().setMasksToBounds_(True)
-        self.tone_prompt_editor = A.NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, 630, 162))
-        self.tone_prompt_editor.setRichText_(False)
-        self.tone_prompt_editor.setFont_(A.NSFont.systemFontOfSize_(12))
-        self.tone_prompt_editor.setTextColor_(PALETTE["text"])
-        self.tone_prompt_editor.setBackgroundColor_(PALETTE["field"])
-        self.tone_prompt_editor.setTextContainerInset_((10, 8))
-        self.tone_prompt_editor.setAccessibilityLabel_("所选话术的全局提示词")
-        self.tone_prompt_editor.setToolTip_("直接喂给生成模型的指令：写清「什么语气 + 别变成什么」，至少 10 字，不含 |。")
-        self.tone_prompt_editor.setDelegate_(self)
-        scroll.setDocumentView_(self.tone_prompt_editor)
-        panel.addSubview_(scroll)
+        self.tone_prompt_editor = self.multiline_editor(
+            panel, 162, "所选话术的全局提示词",
+            "直接喂给生成模型的指令：写清「什么语气 + 别变成什么」，至少 10 字，不含 |。")
 
         self.label(panel, "提示词全局生效，至少 10 字且不含 | 字符；修改后点击「保存配置」立即生效（对应 JEV_TONES）。",
                    18, 8, 650, 18, 10, PALETTE["muted"])
@@ -684,6 +653,29 @@ class SettingsController(NSObject):
         field.cell().setWraps_(True)
         view.addSubview_(field)
         return field
+
+    @objc.python_method
+    def multiline_editor(self, panel, height, label, tooltip):
+        scroll = A.NSScrollView.alloc().initWithFrame_(NSMakeRect(18, 34, 650, height))
+        scroll.setHasVerticalScroller_(True)
+        scroll.setBorderType_(A.NSNoBorder)
+        scroll.setWantsLayer_(True)
+        scroll.layer().setCornerRadius_(ui_style.RADIUS_FIELD)
+        scroll.layer().setBorderColor_(PALETTE["edge"].CGColor())
+        scroll.layer().setBorderWidth_(0.75)
+        scroll.layer().setMasksToBounds_(True)
+        editor = A.NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, 630, height))
+        editor.setRichText_(False)
+        editor.setFont_(A.NSFont.systemFontOfSize_(12))
+        editor.setTextColor_(PALETTE["text"])
+        editor.setBackgroundColor_(PALETTE["field"])
+        editor.setTextContainerInset_((10, 8))
+        editor.setAccessibilityLabel_(label)
+        editor.setToolTip_(tooltip)
+        editor.setDelegate_(self)
+        scroll.setDocumentView_(editor)
+        panel.addSubview_(scroll)
+        return editor
 
     @objc.python_method
     def style_field(self, field):

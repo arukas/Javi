@@ -50,5 +50,24 @@ class InputTargetTests(unittest.TestCase):
         copy_attr.assert_called_once_with(fake_ax_el, fill.ApplicationServices.kAXWindowsAttribute, None)
         self.assertIn('塌树特征', fill.fallback_diagnosis())
 
+    def test_missing_editor_can_only_copy_for_manual_paste(self):
+        from itertools import product
+        import Quartz
+        for manual, copied in product((False, True), repeat=2):
+            target = {'window': {}, 'box': None, 'visual_rect': (0, 400, 600, 100)}
+            if manual:
+                target['manual_region'] = object()
+            with self.subTest(manual=manual, copied=copied), \
+                 patch.object(fill, 'has_accessibility', return_value=True), \
+                 patch.object(fill, '_wechat_app', return_value=Mock()), \
+                 patch.object(fill, '_find_input_box', return_value=object()), \
+                 patch.object(fill, '_copy_to_clipboard', return_value=copied) as copy, \
+                 patch.object(fill, '_ax_set_value') as write, patch.object(Quartz, 'CGEventPost') as post:
+                ok, reason = fill.fill_text('合成候选', target)
+                self.assertEqual((ok, reason), (copied, fill.REASON_COPIED if copied else fill.REASON_COPY_FAILED))
+                copy.assert_called_once_with('合成候选')
+                write.assert_not_called()
+                post.assert_not_called()
+
     def test_wechat_names_include_weixin_alias(self):
         self.assertIn('Weixin', fill.WECHAT_NAMES)

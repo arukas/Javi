@@ -20,7 +20,7 @@ from perception import TextBlock
 import chat_context
 import fill
 import styles
-from judge import LowMemoryError, ModelNotDownloadedError
+from judge import CloudJudgeError, LowMemoryError, ModelNotDownloadedError
 
 
 def hud_harness():
@@ -28,7 +28,7 @@ def hud_harness():
     source = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'HudController')
     names = {'_work_inner', '_set_foreground_state', '_push', '_reply_task', '_reply_current', '_push_reply',
              'applyReplyUpdate_', 'applyWaiting_', '_context_text', '_stream_hook',
-             '_take_pregen', '_gen_with_pregen', '_finish_generate', '_enqueue_prework',
+             '_reset_reply_target', '_clear_prework', '_take_pregen', '_gen_with_pregen', '_finish_generate', '_enqueue_prework',
              '_prejudge_loop', '_pregen_loop', '_analyze', '_run_generation', 'reload_conversations',
              '_context_changed', 'save_background', 'configure_context', 'clear_history',
              '_regen_work', '_regenerate_work', 'regenerateReply_', '_rank_payload', '_payload_from_gen',
@@ -50,7 +50,7 @@ def hud_harness():
     fake_app = SimpleNamespace(key='wechat', display_name='微信', needs_screen_capture=True,
                                read_conversation=read_conv, locate_input=locate,
                                fill_text=Mock(return_value=(True, '已填入')), warm=Mock(return_value=0.0))
-    scope = {'LowMemoryError': LowMemoryError, 'ModelNotDownloadedError': ModelNotDownloadedError,
+    scope = {'CloudJudgeError': CloudJudgeError, 'LowMemoryError': LowMemoryError, 'ModelNotDownloadedError': ModelNotDownloadedError,
              'chat_context': chat_context, 'styles': styles,
              'fill': SimpleNamespace(locate_input=locate, has_accessibility=Mock(return_value=True),
                                      request_accessibility=Mock(),
@@ -69,11 +69,12 @@ def hud_harness():
              'screen_capture_ok': Mock(return_value=True), 'request_screen_capture': Mock(),
              'read_conversation': read_conv,
              'find_wechat_window': Mock(return_value=None),
-             'PALETTE': {'muted': None, 'red': 'RED', 'green': 'GREEN', 'amber': None},
-             'SLOW_TICK': 1, 'BURST_TICK': .45, 'FAST_TICK': .25, 'BURST_READS': 3,
-             'READ_FAILURE_HIDE_S': 2, 'EMPTY_FRAME_REUSE_S': 2,
-             'SETTLE_S': 1.2, 'STABLE_READS': 3, 'EARLY_SETTLE_S': .7, 'MIN_GAP_S': 2}
-    module = ast.fix_missing_locations(ast.Module(body=[klass], type_ignores=[]))
+             'PALETTE': {'muted': None, 'red': 'RED', 'green': 'GREEN', 'amber': None}}
+    timing = set('SLOW_TICK BURST_TICK FAST_TICK BURST_READS READ_FAILURE_HIDE_S EMPTY_FRAME_REUSE_S '
+                 'SETTLE_S STABLE_READS EARLY_SETTLE_S MIN_GAP_S'.split())
+    constants = [n for n in tree.body if isinstance(n, ast.Assign)
+                 and isinstance(n.targets[0], ast.Name) and n.targets[0].id in timing]
+    module = ast.fix_missing_locations(ast.Module(body=[*constants, klass], type_ignores=[]))
     exec(compile(module, str(ROOT / 'src/hud.py'), 'exec'), scope)
     return scope['Harness'], scope
 

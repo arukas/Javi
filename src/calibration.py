@@ -26,7 +26,7 @@ class Calibration:
         return cls(*(float(v) for v in value.split(',')))
 
     def serialize(self):
-        return ','.join(f'{v:.3f}' for v in self.__dict__.values())
+        return ','.join(str(v) for v in self.__dict__.values())
 
     def matches(self, win):
         return (abs(win.w - self.window_width) < 1

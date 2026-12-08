@@ -34,7 +34,6 @@ def build_app():
 
 class HudReplyTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch('input_region.locate_visual_input', return_value=None))
         self.h = h = Harness()
         HUD['read_conversation'].reset_mock()
         HUD['read_conversation'].side_effect = None
@@ -162,22 +161,18 @@ class HudReplyTests(unittest.TestCase):
             return {'box': None}
 
         with patch.object(HUD['FAKE_APP'], 'locate_input', side_effect=switch_foreground), \
-             patch('input_region.locate_visual_input') as lvi, \
-             patch('visual_fill.chat_signature') as sig:
+             patch('perception.capture_window') as capture:
             self.incoming()
-            lvi.assert_not_called()
-            sig.assert_not_called()
+            capture.assert_not_called()
         self.assertIsNone(self.h._input_target)
         self.assertIsNone(self.h._reply_key)
         self.assertIsNone(self.h._pregen_req)
 
     def test_visual_fallback_reuses_frame_input_rect_without_extra_capture(self):
         with patch.object(HUD['FAKE_APP'], 'locate_input', return_value={'box': None}), \
-             patch('input_region.locate_visual_input') as lvi, \
-             patch('visual_fill.chat_signature') as sig:
+             patch('perception.capture_window') as capture:
             self.incoming()
-            lvi.assert_not_called()
-            sig.assert_not_called()
+            capture.assert_not_called()
         self.assertIsNotNone(self.h._input_target)
         self.assertNotIn('chat_signature', self.h._input_target)
 
@@ -920,12 +915,10 @@ class HudReplyTests(unittest.TestCase):
         }
         HUD['frontmost_app'].return_value = ax_app
 
-        with patch('visual_fill.chat_signature') as sig, \
-                patch('input_region.locate_visual_input') as lvi:
+        with patch('perception.capture_window') as capture:
             self.h._work_inner()
 
-            sig.assert_not_called()
-            lvi.assert_not_called()
+            capture.assert_not_called()
 
         HUD['screen_capture_ok'].assert_not_called()
         self.assertIsNotNone(self.h._input_target)

@@ -15,7 +15,7 @@ Design notes
     Appearance stays pinned to Aqua so labels and controls keep the same tested contrast.
   * 「填入」 is dispatched through the per-app adapter layer (src/apps/) into the current
     chat app's input box (OCR path: accessibility writes via src/fill.py; text path: AX value-set
-    with a keyboard-events fallback). No clipboard, and nothing is ever sent. It needs
+    with a keyboard-events fallback). The OCR adapter can copy for manual paste. It needs
     the Accessibility permission; when that is missing the HUD asks for it and reports
     the failure.
 """
@@ -286,7 +286,7 @@ class HudController(NSObject):
         # glm-4-flash-class pricing, and superseded results are never consumed.
         self._pregen_req = None              # (text, context, tones tuple, reply epoch)
         self._pregen_result = None           # (text, tones, gen dict, reply epoch)
-        self._pregen_running = False         # a pre-generation request is in flight
+        self._pregen_running = None          # (text, tones, reply epoch) of the in-flight call
         self._pregen_event = threading.Event()
         threading.Thread(target=self._pregen_loop, daemon=True).start()
         self._burst_left = BURST_READS       # short-cadence reads left after a change
@@ -811,10 +811,7 @@ class HudController(NSObject):
         self._foreground_epoch += 1
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._reply_key = None
-        self.last_seen = self.analyzed_text = None
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._reset_reply_target()
         self._fingerprint = self._last_full = self._layout_key = None
         self._empty_frame_since = None
         self._input_target = self._input_window = None
@@ -1131,26 +1128,24 @@ class HudController(NSObject):
         for slot in range(styles.MAX_SLOTS):
             for row in range(styles.PER_TONE):
                 if (slot, row) not in wanted and self._slot_active(slot):
-                    r = self._rows[slot][row]
-                    r["prob"].setStringValue_("")
-                    r["text"].setStringValue_("")
-                    self._set_progress(slot, row, None)
-                    for c in self._row_controls(slot, row):
-                        c.setHidden_(True)
-                    self.cand_texts[slot * styles.PER_TONE + row] = None
+                    self._clear_candidate_row(slot, row)
         self._relayout()
 
     @objc.python_method
     def _clear_candidates(self):
         for slot in range(styles.MAX_SLOTS):
             for row in range(styles.PER_TONE):
-                r = self._rows[slot][row]
-                r["prob"].setStringValue_("")
-                r["text"].setStringValue_("")
-                self._set_progress(slot, row, None)
-                for c in self._row_controls(slot, row):
-                    c.setHidden_(True)
-                self.cand_texts[slot * styles.PER_TONE + row] = None
+                self._clear_candidate_row(slot, row)
+
+    @objc.python_method
+    def _clear_candidate_row(self, slot, row):
+        r = self._rows[slot][row]
+        r["prob"].setStringValue_("")
+        r["text"].setStringValue_("")
+        self._set_progress(slot, row, None)
+        for c in self._row_controls(slot, row):
+            c.setHidden_(True)
+        self.cand_texts[slot * styles.PER_TONE + row] = None
 
     @objc.python_method
     def _display_height(self) -> float:
@@ -1287,8 +1282,7 @@ class HudController(NSObject):
                     _log(f"保存会话话术记忆失败: {type(exc).__name__}")
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._clear_prework()
         if not self.analyzed_text:
             self.last_seen = None
         # the panel is sized by how many slots are in use, so re-lay-out *before* the new
@@ -1455,20 +1449,19 @@ class HudController(NSObject):
         return "候选回复 · 排序中…" if pending else "候选回复（按合适度排序）"
 
     def applyTones_(self, payload):
-        if not self._payload_current(payload):
-            return
-        self._set_candidate_header(self._cand_header(payload))
-        total = sum(len(items) for _s, _t, items in payload)
-        self._render("status", f"已换话术 · {total} 条", PALETTE["muted"])
-        self._render_groups(payload)
+        self._show_refreshed_candidates(payload, "已换话术")
 
     def applyRegenerated_(self, payload):
+        self._show_refreshed_candidates(payload, "已重新生成")
+
+    @objc.python_method
+    def _show_refreshed_candidates(self, payload, status):
         if not self._payload_current(payload):
             return
         self._set_candidate_header(self._cand_header(payload))
         total = sum(len(items) for _s, _t, items in payload)
         self._render_groups(payload)
-        self._render("status", f"已重新生成 · {total} 条", PALETTE["muted"])
+        self._render("status", f"{status} · {total} 条", PALETTE["muted"])
 
     # ------------------------------------------------------------ controls
     def regenerateReply_(self, sender):
@@ -1511,10 +1504,7 @@ class HudController(NSObject):
         self._paused = not self._paused
         self.pause_item.setTitle_("继续读屏" if self._paused else "暂停读屏")
         if self._paused:
-            self._prejudge_req = None        # a paused app judges nothing further
-            self._prejudge_result = None
-            self._pregen_req = None          # …and generates nothing further
-            self._pregen_result = None
+            self._clear_prework()
             if self._ov_panel.isVisible():   # frozen boxes would lie about "realtime"
                 self._ov_panel.orderOut_(None)
             self._render("status", "已暂停 · 不再读屏", PALETTE["amber"])
@@ -1551,10 +1541,7 @@ class HudController(NSObject):
             return
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._prejudge_req = None      # "re-analyze" means re-run, not reuse the pre-judge
-        self._prejudge_result = None
-        self._pregen_req = None        # …and not reuse the early generation either
-        self._pregen_result = None
+        self._clear_prework()
         self.last_seen = None
         self.analyzed_text = None
         self._stream_rows = {}
@@ -1641,11 +1628,7 @@ class HudController(NSObject):
         self._app = app
         self._foreground_epoch += 1
         self._reply_epoch += 1
-        self._reply_key = None
-        self.last_seen = None
-        self.analyzed_text = None
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._reset_reply_target()
         self._gen_epoch += 1
         self._fingerprint = None
         self._last_full = None
@@ -1805,11 +1788,7 @@ class HudController(NSObject):
                 # Retire every reply callback before hiding; otherwise an in-flight
                 # generation from the last visible frame could call _show() again.
                 self._reply_epoch += 1
-                self._reply_key = None
-                self.last_seen = None
-                self.analyzed_text = None
-                self._prejudge_req = self._prejudge_result = None
-                self._pregen_req = self._pregen_result = None
+                self._reset_reply_target()
                 self._gen_epoch += 1
                 self._fingerprint = None
                 self._last_full = None
@@ -1854,15 +1833,21 @@ class HudController(NSObject):
             # the settle/analyze gate below still runs every read; an unchanged frame
             # just skips re-deriving the messages it would act on
             res = self._last_full
-        elif (not res.get("manual_calibration") and not res.get("n_blocks")
+        elif (app.needs_screen_capture and not res.get("manual_calibration")
+              and not res.get("input_unresolved") and not res.get("n_blocks")
               and not res["messages"] and self._last_full is not None
-              and self._last_full.get("messages")):
+              and self._last_full.get("messages")
+              and self._last_full["window"]["wid"] == live_window["wid"]
+              and self._last_full.get("layout") == res.get("layout")
+              and (not res.get("chat_title") or res["chat_title"] == self._last_full.get("chat_title"))):
             # Transient empty frame (#58): the window is still enumerated and the capture
             # succeeded, but OCR returned 0 blocks (4.x redraw glitch). Reuse the
             # last good read so the settle gate keeps its target and timer. Entering the
             # streak retires in-flight workers once (a candidate computed for a vanished
             # message must never surface) but keeps the reply target and re-arms both
             # prework halves at the new epoch, so the settle path stays the fast one.
+            # Retry OCR during the grace period, even if the blank pixels stay still.
+            self._fingerprint = None
             now_mono = time.monotonic()
             if (self._empty_frame_since is not None
                     and now_mono - self._empty_frame_since > EMPTY_FRAME_REUSE_S):
@@ -1939,8 +1924,7 @@ class HudController(NSObject):
             }
             target["app"] = app.key   # 填入前复核：目标必须属于当前 App
             if target["box"] is None and app.needs_screen_capture:
-                # 复用本帧已算出的 input_rect，不再二次截屏（#139 停用 visual_fill 后，
-                # chat_signature 已无任何消费者，visual_rect 仅作复制兜底触发条件与检测框绘制）。
+                # 当前帧的输入区同时供检测框和手动粘贴兜底使用。
                 target["visual_rect"] = res.get("input_rect")
             if capture_foreground_epoch != self._foreground_epoch:
                 self._next_read_ts = time.time() + FAST_TICK
@@ -1973,11 +1957,7 @@ class HudController(NSObject):
                 if self._reply_key is not None or self.last_seen is not None or self.analyzed_text is not None:
                     self._reply_epoch += 1
                     self._gen_epoch += 1
-                self._reply_key = None
-                self.last_seen = None
-                self.analyzed_text = None
-                self._prejudge_req = self._prejudge_result = None
-                self._pregen_req = self._pregen_result = None
+                self._reset_reply_target()
                 if title_changed or fresh_frame or not getattr(self, "_ignored_painted", False):
                     self._ignored_painted = True
                     self._push("applyIgnored:", chat_title)
@@ -2030,11 +2010,7 @@ class HudController(NSObject):
             self._active_context = context
             if key != self._reply_key:
                 self._reply_epoch += 1
-                self._reply_key = key
-                self.last_seen = None
-                self.analyzed_text = None
-                self._prejudge_req = self._prejudge_result = None
-                self._pregen_req = self._pregen_result = None
+                self._reset_reply_target(key)
                 self._gen_epoch += 1
 
             # 检测框已在 observe/上下文之前推送过（见上方注释）：一轮读屏只画一次，
@@ -2119,6 +2095,19 @@ class HudController(NSObject):
                 self._last_skip_reason = None
 
     @objc.python_method
+    def _reset_reply_target(self, key=None):
+        with self._context_lock:
+            self._reply_key = key
+            self.last_seen = self.analyzed_text = None
+            self._clear_prework()
+
+    @objc.python_method
+    def _clear_prework(self):
+        with self._context_lock:
+            self._prejudge_req = self._prejudge_result = None
+            self._pregen_req = self._pregen_result = None
+
+    @objc.python_method
     def _enqueue_prework(self, newest, context, prev_text):
         """Queue the prejudge + pregen halves at the current reply epoch (latest-wins).
 
@@ -2128,14 +2117,15 @@ class HudController(NSObject):
         dropdown click during the window invalidates the result at consumption time
         (checked in _take_pregen).
         """
-        self._prejudge_req = (newest.text, context,
-                              newest.sender, prev_text, self._reply_epoch)
-        self._prejudge_result = None
-        self._prejudge_event.set()
-        self._pregen_req = (newest.text, context,
-                            tuple(self.slot_tones), self._reply_epoch)
-        self._pregen_result = None
-        self._pregen_event.set()
+        with self._context_lock:
+            self._prejudge_req = (newest.text, context,
+                                  newest.sender, prev_text, self._reply_epoch)
+            self._prejudge_result = None
+            self._prejudge_event.set()
+            self._pregen_req = (newest.text, context,
+                                tuple(self.slot_tones), self._reply_epoch)
+            self._pregen_result = None
+            self._pregen_event.set()
 
     @objc.python_method
     def _run_analysis(self, newest, msgs, prev_text: str):
@@ -2163,9 +2153,10 @@ class HudController(NSObject):
         while True:
             try:
                 self._prejudge_event.wait()
-                self._prejudge_event.clear()
-                req = self._prejudge_req
-                self._prejudge_req = None
+                with self._context_lock:
+                    self._prejudge_event.clear()
+                    req = self._prejudge_req
+                    self._prejudge_req = None
                 if req is None:
                     continue
                 text, context, sender, prev, epoch = req
@@ -2211,30 +2202,30 @@ class HudController(NSObject):
         while True:
             try:
                 self._pregen_event.wait()
-                self._pregen_event.clear()
-                req = self._pregen_req
-                self._pregen_req = None
-                if req is None:
-                    continue
-                text, context, tones, epoch = req
-                self.reload_conversations()
-                if self._paused or text != self.last_seen or epoch != self._reply_epoch:
-                    continue          # superseded while queued: only the newest text counts
-                self._pregen_running = True
+                with self._context_lock:
+                    self._pregen_event.clear()
+                    req = self._pregen_req
+                    self._pregen_req = None
+                    if req is None:
+                        continue
+                    text, context, tones, epoch = req
+                    self.reload_conversations()
+                    if self._paused or text != self.last_seen or epoch != self._reply_epoch:
+                        continue
+                    self._pregen_running = (text, tones, epoch)
                 gen = None
                 try:
                     gen = self.generator.generate(chat_context.model_message(text, context), "", list(tones), context)
                 except Exception:
                     gen = None        # a failed early run just means the settle path regenerates
-                # store BEFORE clearing _pregen_running, so _take_pregen never observes
-                # "not running" without the result already visible
-                self.reload_conversations()
-                if (gen is not None and not self._paused and text == self.last_seen
-                        and epoch == self._reply_epoch):
-                    self._pregen_result = (text, tones, gen, epoch)
-                self._pregen_running = False
+                with self._context_lock:
+                    self.reload_conversations()
+                    if (gen is not None and not self._paused and text == self.last_seen
+                            and epoch == self._reply_epoch):
+                        self._pregen_result = (text, tones, gen, epoch)
+                    self._pregen_running = None
             except Exception:
-                self._pregen_running = False
+                self._pregen_running = None
 
     @objc.python_method
     def _take_pregen(self, text: str, tones: tuple) -> tuple[dict | None, float]:
@@ -2247,18 +2238,22 @@ class HudController(NSObject):
         hundred ms — still cheaper than a fresh call, and free of a second TLS handshake).
         """
         t0 = time.perf_counter()
-        deadline = time.time() + 30   # generation's own timeout; never wait longer
-        while time.time() < deadline:
-            if not self._reply_current():
-                return None, (time.perf_counter() - t0) * 1000
-            r = self._pregen_result
-            if (r is not None and r[0] == text and r[1] == tones
-                    and r[3] == self._reply_epoch):
-                self._pregen_result = None      # spent: each result is consumed exactly once
-                return r[2], (time.perf_counter() - t0) * 1000
-            if (not self._pregen_running
-                    and (self._pregen_req is None or self._pregen_req[0] != text)):
-                return None, (time.perf_counter() - t0) * 1000
+        while time.perf_counter() - t0 < 30:
+            with self._context_lock:
+                if not self._reply_current():
+                    break
+                key = (text, tones, self._reply_epoch)
+                r = self._pregen_result
+                if r is not None and (r[0], r[1], r[3]) == key:
+                    self._pregen_result = None
+                    return r[2], (time.perf_counter() - t0) * 1000
+                if self._pregen_running != key:
+                    # The settled worker can claim this request while the resident worker
+                    # is finishing an older chat. Only one of them can take the slot.
+                    req = self._pregen_req
+                    if req is not None and (req[0], req[2], req[3]) == key:
+                        self._pregen_req = None
+                    break
             time.sleep(0.03)
         return None, (time.perf_counter() - t0) * 1000
 
@@ -2326,10 +2321,7 @@ class HudController(NSObject):
         self._context_version += 1
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._reply_key = None
-        self.last_seen = self.analyzed_text = None
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._reset_reply_target()
         self._active_context = None
         self._observed_messages = None
         self._observed_offset = 0
@@ -2412,7 +2404,7 @@ class HudController(NSObject):
                 [chat_context.message_record(m) for m in msgs],
                 self._observed_offset + next(i for i, m in enumerate(msgs) if m is newest),
                 limit=self.context_limit,
-                background=store.data.get(title, {}).get('background', '') if store else "")
+                background=store.background(title) if store else "")
 
     @objc.python_method
     def _analyze(self, newest, msgs, prev_text: str = ""):
@@ -2660,11 +2652,7 @@ class HudController(NSObject):
             self._gen_epoch += 1
             self._fingerprint = None
             self._last_full = None
-            self._reply_key = None
-            self.last_seen = None
-            self.analyzed_text = None
-            self._prejudge_req = self._prejudge_result = None
-            self._pregen_req = self._pregen_result = None
+            self._reset_reply_target()
             self._ignored_painted = muted
         if muted:
             self.applyIgnored_(title)

@@ -65,18 +65,3 @@ def input_outline(image):
     else:
         by, bl, br = max(bottoms)
     return (min(left,bl)/w, y/h, (max(right,br)-min(left,bl))/w, (by-y)/h)
-
-
-def locate_visual_input(win):
-    from perception import capture_image
-    try:
-        image = capture_image(win['wid'])
-        if image is None:
-            return None
-        rect = input_outline(image)
-    except Exception:
-        return None
-    if rect is None:
-        return None
-    x, y, w, h = rect
-    return (win['x']+x*win['w'], win['y']+y*win['h'], w*win['w'], h*win['h'])

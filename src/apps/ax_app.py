@@ -11,6 +11,7 @@ ExEditor-qq-msg-editor 的 AXTextArea，其 AXDescription 是未截断的联系�
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 import threading
 import time
@@ -26,7 +27,6 @@ if __name__ == "__main__" and not __package__:   # CLI 自测：python src/apps/
 
 import fill
 from perception import Message, WindowInfo
-from visual_fill import plain_text
 
 KEY = "qq"
 DISPLAY_NAME = "聊天工具"
@@ -183,7 +183,7 @@ def _texts(ax, container) -> str:
 def extract_messages(ax, window, editor, max_messages: int = MAX_MESSAGES) -> list[Message]:
     """窗口子树 → 有序消息列表（底部最新）。坐标按窗口归一化、顶部原点，与 OCR 路径口径一致。"""
     win_rect = ax.rect(window)
-    if win_rect is None:
+    if max_messages <= 0 or win_rect is None:
         return []
     ed_rect = ax.rect(editor) if editor is not None else None
     wx, wy, ww, wh = win_rect
@@ -220,11 +220,11 @@ def extract_messages(ax, window, editor, max_messages: int = MAX_MESSAGES) -> li
 
 
 def fingerprint(title: str, msgs: list[Message]) -> bytes:
-    """(标题, [(方向, 正文)…]) 的摘要，替代像素指纹做 unchanged 短路。"""
-    h = hashlib.sha1(title.encode("utf-8"))
-    for m in msgs:
-        h.update(b"\n" + m.side.encode("ascii") + b"\t" + m.text.encode("utf-8"))
-    return h.digest()
+    """Include every variable AX field the HUD reuses, including sender and overlay geometry."""
+    rows = [(m.side, m.text, m.sender, m.x, m.y, m.w, m.h) for m in msgs]
+    data = json.dumps((title, rows), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(data.encode("utf-8")).digest()
+
 
 
 # ------------------------------------------------------------------ 进程与窗口
@@ -398,8 +398,7 @@ def _norm(s: str) -> str:
 def _landed(before: str, after: str, text: str) -> bool:
     """读回校验：内容真的变了（after != before）且归一化后以新文本结尾。
 
-    只查子串会把「草稿已包含回复」误判成已填入——对齐 fill.py 的 endswith 与
-    visual_fill 的 after != before。"""
+    只查子串会把「草稿已包含回复」误判成已填入。"""
     return after != before and _norm(after).endswith(_norm(text))
 
 
@@ -448,8 +447,16 @@ def fill_text(text: str, target=None, ax=None) -> tuple[bool, str]:
         _FILL_LOCK.release()
 
 
+def plain_text(text):
+    # No control characters can become Enter/Tab shortcuts. Preserve visible text.
+    return ''.join(' ' if c in '\r\n\t\u0085\u2028\u2029' else c for c in text
+                   if c in '\r\n\t\u0085\u2028\u2029' or unicodedata.category(c) not in ('Cc', 'Cs'))
+
+
 def _utf16_chunks(text: str, size: int = 20) -> list[str]:
     """按 UTF-16 单元（≤ size）切段，不拆开代理对——emoji 在 UTF-16 里占两个单元。"""
+    if size < 2:
+        raise ValueError("chunk size must fit one UTF-16 surrogate pair")
     units = text.encode("utf-16-le")
     total = len(units) // 2
     out = []

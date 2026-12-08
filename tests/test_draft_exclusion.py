@@ -88,9 +88,33 @@ class DraftExclusionTests(unittest.TestCase):
              patch('input_region.input_outline',return_value=(.32,.6,.65,.39)), \
              patch.object(p,'_fingerprint',return_value=b'x'*100), \
              patch.object(p,'ocr_image',return_value=[block('消息', .5)]) as ocr:
-            result=p.read_conversation(prev_fingerprint=b'x'*100,prev_layout=(1,800,600,.75))
-            self.assertFalse(result['unchanged'])
-            ocr.assert_called_once()
-            result=p.read_conversation(prev_fingerprint=b'x'*100,prev_layout=(1,800,600,.6))
+            for prev_layout in ((1,800,600,.75,.32), (1,800,600,.6,.24)):
+                result=p.read_conversation(prev_fingerprint=b'x'*100,prev_layout=prev_layout)
+                self.assertFalse(result['unchanged'])
+            result=p.read_conversation(prev_fingerprint=b'x'*100,prev_layout=result['layout'])
             self.assertTrue(result['unchanged'])
-            self.assertEqual(ocr.call_count,1)
+            self.assertEqual(ocr.call_count,2)
+
+    def test_short_message_left_of_the_old_crop_reaches_vision_and_the_hud(self):
+        from probe.benchmark_recognition import WIDTH, HEIGHT, draw_label
+        win = p.WindowInfo(42, 1, '微信', 0, 0, WIDTH, HEIGHT)
+        ctx = Q.CGBitmapContextCreate(None, WIDTH, HEIGHT, 8, WIDTH*4,
+                                      Q.CGColorSpaceCreateDeviceRGB(), Q.kCGImageAlphaPremultipliedLast)
+        Q.CGContextSetRGBFillColor(ctx, .98, .98, .98, 1)
+        Q.CGContextFillRect(ctx, Q.CGRectMake(0, 0, WIDTH, HEIGHT))
+        draw_label(ctx, 'TEAM', 270, 46)
+        before = Q.CGBitmapContextCreateImage(ctx)
+        Q.CGContextSetRGBFillColor(ctx, .91, .91, .92, 1)
+        Q.CGContextFillRect(ctx, Q.CGRectMake(265, HEIGHT-306, 135, 56))
+        draw_label(ctx, 'HELLO', 277, 287)
+        after = Q.CGBitmapContextCreateImage(ctx)
+        with patch.object(p, 'find_wechat_window', return_value=win), \
+             patch.object(p, 'capture_window', return_value=True), \
+             patch.object(p, '_load_png_image', side_effect=[before, after]), \
+             patch('input_region.input_outline', return_value=(.15,.8,.85,.2)):
+            old = p.read_conversation()
+            new = p.read_conversation(prev_layout=old['layout'], prev_fingerprint=old['fingerprint'])
+        self.assertEqual(old['messages'], [])
+        self.assertFalse(new['unchanged'])
+        self.assertEqual(new['chat_title'], 'TEAM')
+        self.assertEqual([(m.text, m.side) for m in new['messages']], [('HELLO', 'them')])

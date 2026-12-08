@@ -8,7 +8,6 @@ import argparse
 import sys,time,tempfile
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from pathlib import Path
 from unittest.mock import patch,Mock
 import AppKit as A,Quartz as Q
 from Foundation import NSDate,NSURL
@@ -23,13 +22,23 @@ assert h._calibration is None and not h._calibrating
 from calibration_ui import CalibrationController
 from perception import WindowInfo
 parser=argparse.ArgumentParser()
-parser.add_argument('image')
-parser.add_argument('--window',type=float,nargs=2,required=True)
-parser.add_argument('--region',type=float,nargs=4,required=True)
-parser.add_argument('--input-region',type=float,nargs=4,required=True)
+parser.add_argument('image', nargs='?', help='default: generated Retina chat fixture')
+parser.add_argument('--window',type=float,nargs=2)
+parser.add_argument('--region',type=float,nargs=4)
+parser.add_argument('--input-region',type=float,nargs=4)
 args=parser.parse_args()
-f=str(Path(args.image).resolve())
-s=Q.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(f),None);i=Q.CGImageSourceCreateImageAtIndex(s,0,None)
+if args.image:
+ if not all((args.window, args.region, args.input_region)):
+  parser.error('provide --window, --region and --input-region with a screenshot')
+ f=str(Path(args.image).resolve())
+ source=Q.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(f),None)
+ i=Q.CGImageSourceCreateImageAtIndex(source,0,None)
+else:
+ from benchmark_recognition import scene
+ i,_=scene(render_text=True)
+ args.window=(734,599)
+ args.region=(220,60,505,425)
+ args.input_region=(222,490,493,90)
 win=WindowInfo(99,1,'微信',0,0,*args.window)
 with tempfile.TemporaryDirectory() as d:
  p=Path(d)/'env';p.write_text('# test\nCUSTOM=preserved\n')

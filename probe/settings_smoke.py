@@ -12,7 +12,6 @@ import time
 from unittest.mock import patch
 
 import AppKit as A
-import Quartz
 from Foundation import NSDate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tests'))
 from test_settings import Server, SettingsNetwork
 import userconfig
+import styles
 from settings import SettingsController
 from test_hud_reply import HudReplyTests, block
 import chat_context
@@ -41,19 +41,11 @@ def request_button(controller, prefix, title):
 
 def render_window(controller, path):
     controller.window.display()
-    image = Quartz.CGWindowListCreateImage(
-        Quartz.CGRectNull, Quartz.kCGWindowListOptionIncludingWindow,
-        controller.window.windowNumber(), Quartz.kCGWindowImageBoundsIgnoreFraming)
-    if not image:
-        view = controller.window.contentView()
-        bitmap = view.bitmapImageRepForCachingDisplayInRect_(view.bounds())
-        view.cacheDisplayInRect_toBitmapImageRep_(view.bounds(), bitmap)
-        bitmap.representationUsingType_properties_(
-            A.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
-    if image:
-        data = A.NSBitmapImageRep.alloc().initWithCGImage_(image)
-        data.representationUsingType_properties_(
-            A.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
+    view = controller.window.contentView()
+    bitmap = view.bitmapImageRepForCachingDisplayInRect_(view.bounds())
+    view.cacheDisplayInRect_toBitmapImageRep_(view.bounds(), bitmap)
+    bitmap.representationUsingType_properties_(
+        A.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
 
 
 app = A.NSApplication.sharedApplication()
@@ -64,6 +56,7 @@ try:
         path = Path(directory) / 'env'
         path.write_text('# keep\nJEV_TONES="名字=说明"\n')
         userconfig.load()
+        styles.reload()
         fixture = HudReplyTests()
         fixture.setUp()
         h = fixture.h
@@ -115,6 +108,16 @@ try:
         assert path.stat().st_mode & 0o777 == 0o600
         assert not userconfig.get('OPENAI_API_KEY'), 'must not hot reload'
         assert not c.changed()
+        # Editing or resetting any built-in tone only affects the unsaved draft.
+        for tone in styles.BUILTIN:
+            c.tone_prompt_picker.selectItemWithTitle_(tone)
+            app.sendAction_to_from_(c.tone_prompt_picker.action(), c, c.tone_prompt_picker)
+            c.tone_prompt_editor.setString_('用一句完整的话礼貌回复对方。')
+            c.tonePromptEdited_(None)
+            assert c.changed_tone_prompts() and c.tone_reset_btn.isEnabled()
+            c.tone_reset_btn.performClick_(None)
+            assert c.tone_prompt_editor.string() == styles.BUILTIN[tone]
+            assert not c.changed_tone_prompts()
         for index, name in enumerate(('jev', 'openai', 'anthropic')):
             c.tabs.selectTabViewItemAtIndex_(index)
             A.NSRunLoop.currentRunLoop().runUntilDate_(
