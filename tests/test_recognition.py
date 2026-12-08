@@ -55,7 +55,7 @@ class RecognitionTests(unittest.TestCase):
              patch.object(perception, 'capture_window', return_value=True), \
              patch.object(perception, '_load_png_image', return_value=image), \
              patch('input_region.input_outline', return_value=(pane_left, .85, 1-pane_left, .14)), \
-             patch.object(perception, 'ocr_image', return_value=[block('测试群', 230, 20, 80), *blocks]):
+             patch.object(perception, 'ocr_image', return_value=[block('测试群', pane_left*600+38, 20, 80), *blocks]):
             result = perception.read_conversation(calibration=calibration)
         self.assertEqual(result['chat_title'], '测试群')
         fixtures.HUD['read_conversation'].return_value = result

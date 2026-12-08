@@ -52,16 +52,12 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/app"
 echo "==> 拷贝 Python 源码（版本 $VERSION / Python $PY_PIN）"
 cd "$ROOT"
 cp -R src "$APP/Contents/Resources/app/src"
-cp pyproject.toml uv.lock README.md .python-version "$APP/Contents/Resources/app/"
+cp pyproject.toml uv.lock README.md PRIVACY.md .python-version LICENSE NOTICE "$APP/Contents/Resources/app/"
 mkdir -p "$APP/Contents/Resources/app/packaging"
 cp packaging/bootstrap_uv.sh "$APP/Contents/Resources/app/packaging/"
-# MIT requires the copyright notice to travel with a distributed copy;
-# NOTICE asks the same of itself on redistribution (#86)
-if [ -f LICENSE ]; then cp LICENSE "$APP/Contents/Resources/app/"; fi
-if [ -f NOTICE ]; then cp NOTICE "$APP/Contents/Resources/app/"; fi
 if [ -f .env.example ]; then cp .env.example "$APP/Contents/Resources/app/"; fi
 # never ship local secrets or caches
-rm -rf "$APP/Contents/Resources/app/src/__pycache__"
+find "$APP/Contents/Resources/app/src" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$APP/Contents/Resources/app" -name '.DS_Store' -delete
 
 echo "==> 写 Info.plist"
@@ -141,28 +137,14 @@ export UV_PROJECT_ENVIRONMENT="$VENV"
 export USE_TF=0                  # laya/transformers: skip the TensorFlow probe
 export HF_HUB_DISABLE_TELEMETRY=1
 
-# The venv must exist AND be the interpreter this bundle pins (@PYTHON_PIN@, written by
-# build_app.sh). uv keeps an existing environment as-is, so a venv built by a different
-# python would silently survive a rebuild — treat a mismatch like a missing venv.
-ready=0
-if [ -x "$VENV/bin/python" ]; then
-    found="$("$VENV/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo '?')"
-    if [ "$found" = "@PYTHON_PIN@" ]; then
-        ready=1
-    else
-        log "虚拟环境是 Python $found，本包需要 @PYTHON_PIN@ —— 重建"
-    fi
-fi
-
-if [ "$ready" = 0 ]; then
-    rm -rf "$VENV"
+if [ ! -x "$VENV/bin/python" ]; then
     log "正在创建虚拟环境并安装依赖（需要几分钟，请保持联网）"
     osascript -e 'display notification "正在准备运行环境（几分钟，需联网）" with title "jev-chat-jarvis"' >/dev/null 2>&1
-    # --frozen: use the shipped uv.lock exactly, never re-resolve at runtime
-    if ! uv sync --frozen --python "@PYTHON_PIN@" --project "$RES/app" --quiet >>"$LOG" 2>&1; then
-        die "依赖安装失败，请查看日志"
-    fi
-    log "依赖安装完成"
+fi
+# A matching interpreter can exist halfway through another launch's installation.
+# Let uv synchronize against the shipped lock, including after a bundle upgrade.
+if ! uv sync --frozen --inexact --python "@PYTHON_PIN@" --project "$RES/app" --quiet >>"$LOG" 2>&1; then
+    die "依赖安装失败，请查看日志"
 fi
 
 log "启动 hud.py"
@@ -204,38 +186,7 @@ fi
   || echo "    跳过图标（生成失败，不影响使用）"
 
 echo "==> 校验"
-check() {  # fail the build instead of shipping a broken bundle silently
-    if ! eval "$2" >/dev/null 2>&1; then
-        echo "    ✗ $1" >&2
-        exit 1
-    fi
-    echo "    ✓ $1"
-}
-check "Info.plist 合法"            "plutil -lint '$APP/Contents/Info.plist'"
-check "启动器可执行"                "[ -x '$APP/Contents/MacOS/jev-jarvis' ]"
-check "启动器是原生 Mach-O"         "file '$APP/Contents/MacOS/jev-jarvis' | grep -q 'Mach-O'"
-check "启动器仅含 arm64 切片"        "lipo -archs '$APP/Contents/MacOS/jev-jarvis' | grep -qw arm64"
-check "Info.plist 声明仅 arm64"     "plutil -extract LSArchitecturePriority.0 raw '$APP/Contents/Info.plist' | grep -q arm64"
-check "bootstrap 可执行"            "[ -x '$APP/Contents/Resources/launcher.zsh' ]"
-check "源码进包（hud.py）"          "[ -f '$APP/Contents/Resources/app/src/hud.py' ]"
-check "锁文件进包（uv.lock）"        "[ -f '$APP/Contents/Resources/app/uv.lock' ]"
-check "uv 安装脚本进包"             "[ -f '$APP/Contents/Resources/app/packaging/bootstrap_uv.sh' ]"
-check "Python 版本进包"             "[ -f '$APP/Contents/Resources/app/.python-version' ]"
-check "许可证进包（MIT）"           "[ -f '$APP/Contents/Resources/app/LICENSE' ]"
-check "通知文件进包（NOTICE）"       "[ -f '$APP/Contents/Resources/app/NOTICE' ]"
-check "依赖版本已冻结到 $PY_PIN"     "grep -q '${PY_PIN}' '$APP/Contents/Resources/launcher.zsh'"
-check "运行时不会改写已签名包"       "grep -q '^export PYTHONDONTWRITEBYTECODE=1' '$APP/Contents/Resources/launcher.zsh'"
-check "没夹带缓存"                  "[ ! -d '$APP/Contents/Resources/app/src/__pycache__' ]"
-# a key that leaked into src/ would ship to whoever gets the bundle. src/builtin.py is the
-# single deliberate exception — it holds the shared default that lets an unconfigured install
-# produce candidates at all, which is why that token must be scope-limited and capped.
-# Every other file still has to be clean, so accidental leaks stay caught.
-if grep -rEl --binary-files=without-match --exclude=builtin.py 'sk-[A-Za-z0-9]{20,}' \
-        "$APP/Contents/Resources/app/src" "$APP/Contents/Resources/app/.env.example" 2>/dev/null | grep -q .; then
-    echo "    ✗ 源码里疑似有 API key" >&2
-    exit 1
-fi
-echo "    ✓ 没夹带 API key（builtin.py 的内置凭据是刻意保留的）"
+"$ROOT/packaging/check_bundle.sh" "$APP" "$PY_PIN"
 
 echo "==> 完成"
 du -sh "$APP" | awk '{print "    包体积: " $1}'

@@ -89,20 +89,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "==> 校验（把 zip 解压回来，模拟别人拿到的样子）"
 ditto -x -k "$ZIP" "$TMP"
-check() {
-    if ! eval "$2" >/dev/null 2>&1; then
-        echo "    ✗ $1" >&2
-        exit 1
-    fi
-    echo "    ✓ $1"
-}
-check "解压得到 jev-jarvis.app"      "[ -d '$TMP/jev-jarvis.app' ]"
-check "启动器带可执行权限"            "[ -x '$TMP/jev-jarvis.app/Contents/MacOS/jev-jarvis' ]"
-check "启动器是原生 Mach-O"           "file '$TMP/jev-jarvis.app/Contents/MacOS/jev-jarvis' | grep -q 'Mach-O'"
-check "bootstrap 带可执行权限"        "[ -x '$TMP/jev-jarvis.app/Contents/Resources/launcher.zsh' ]"
-check "Info.plist 合法"             "plutil -lint '$TMP/jev-jarvis.app/Contents/Info.plist'"
-check "图标在"                      "[ -f '$TMP/jev-jarvis.app/Contents/Resources/AppIcon.icns' ]"
-check "包内 Python 版本已钉住"        "[ -f '$TMP/jev-jarvis.app/Contents/Resources/app/.python-version' ]"
+"$ROOT/packaging/check_bundle.sh" "$TMP/jev-jarvis.app" "$(cat "$ROOT/.python-version")"
+[[ -s "$TMP/jev-jarvis.app/Contents/Resources/AppIcon.icns" ]] || { echo "缺少发布图标" >&2; exit 1; }
 
 echo "==> 完成"
 du -sh "$ZIP" | awk '{print "    zip 体积: " $1}'
@@ -140,11 +128,9 @@ if [ "$PUBLISH" = 1 ]; then
             PREV="$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || true)"
         fi
         if [ -n "$PREV" ]; then
-            # awk 而非 head：head 截断会让 git log 收到 SIGPIPE，pipefail+set -e 下
-            # 静默杀死整个脚本（退出 141）——v0.5.0 发布时实测死过两次
-            git -C "$ROOT" log --pretty='- %s' "$PREV..HEAD" | awk 'NR<=20'
+            git -C "$ROOT" log -n 20 --pretty='- %s' "$PREV..HEAD"
         else
-            git -C "$ROOT" log --pretty='- %s' | awk 'NR<=20'
+            git -C "$ROOT" log -n 20 --pretty='- %s'
         fi
     } > "$NOTES"
     RELEASE_ARGS=("$TAG" "$ZIP" "$STABLE" "$OUT/SHA256SUMS" --title "jev-jarvis $TAG" --notes-file "$NOTES" --latest)

@@ -23,6 +23,14 @@ def pixels(image):
     return data[:, :, :3]
 
 
+def _near_color(crop, color, tolerance):
+    """All three signed RGB channel differences must fall within the tolerance."""
+    r, g, b = color
+    return ((np.abs(crop[..., 0] - r) <= tolerance)
+            & (np.abs(crop[..., 1] - g) <= tolerance)
+            & (np.abs(crop[..., 2] - b) <= tolerance))
+
+
 def component(mask, sx, sy, limit):
     """Scanline flood fill: bound work for background and avoid per-pixel Python loops.
 
@@ -31,45 +39,58 @@ def component(mask, sx, sy, limit):
     """
     limit = min(limit, 500000)
     h, w = mask.shape
-    seen = np.zeros_like(mask)
+    # Mark visited spans in a private byte buffer. find/rfind scan runs in native code.
+    pending = bytearray(mask.tobytes())
     queue = deque([(sx, sy)])
     left, top, right, bottom, area = sx, sy, sx, sy, 0
     while queue:
         x, y = queue.popleft()
-        if seen[y, x] or not mask[y, x]:
+        row = y * w
+        if not pending[row + x]:
             continue
-        row = mask[y] & ~seen[y]
-        a, b = x, x
-        while a > 0 and row[a-1]: a -= 1
-        while b + 1 < w and row[b+1]: b += 1
-        seen[y, a:b+1] = True
-        area += b-a+1
+        start = pending.rfind(0, row, row + x)
+        start = row if start < 0 else start + 1
+        end = pending.find(0, row + x, row + w)
+        if end < 0:
+            end = row + w
+        area += end - start
         if area > limit:
             return None
-        left, right = min(left, a), max(right, b)
-        top, bottom = min(top, y), max(bottom, y)
+        pending[start:end] = bytes(end-start)
+        left, right = min(left, start-row), max(right, end-row)
+        top, bottom = min(top, y), max(bottom, y+1)
         for ny in (y-1, y+1):
-            if not 0 <= ny < h: continue
-            runs = mask[ny, a:b+1] & ~seen[ny, a:b+1]
-            starts = np.flatnonzero(runs & ~np.r_[False, runs[:-1]])
-            queue.extend((a + int(dx), ny) for dx in starts)
-    return left, top, right+1, bottom+1, area
+            if 0 <= ny < h:
+                offset = (ny-y)*w
+                stop = end + offset
+                seed = pending.find(1, start + offset, stop)
+                while seed >= 0:
+                    queue.append((seed - ny*w, ny))
+                    gap = pending.find(0, seed, stop)
+                    if gap < 0:
+                        break
+                    seed = pending.find(1, gap, stop)
+    return (left, top, right, bottom, area) if area else None
 
 
 def extract(image, blocks, rect, max_messages=12):
+    if not blocks or max_messages <= 0:
+        return []
     rgb = pixels(image)
     H, W = rgb.shape[:2]
     rx, ry, rw, rh = rect
     x0, y0 = round(rx*W), round(ry*H)
     x1, y1 = round((rx+rw)*W), round((ry+rh)*H)
-    crop_full = rgb[y0:y1, x0:x1].astype(np.int16)
+    crop_full = rgb[y0:y1, x0:x1]
     h_full, w_full = crop_full.shape[:2]
+    if not h_full or not w_full:
+        return []
     # Retina captures (≈1468×1198) make component() traverse ~1M pixels per call.
     # Stride-2 downsampling cuts area to 1/4; colour differences between bubble and
     # background survive at half resolution, so classification is unchanged.
     # Synthetic test canvases (≤600px) stay at scale=1 to keep pixel-exact assertions.
     scale = 2 if min(h_full, w_full) > 600 else 1
-    crop = crop_full[::scale, ::scale] if scale > 1 else crop_full
+    crop = crop_full[::scale, ::scale].astype(np.int16)
     h, w = crop.shape[:2]
     # A tall bubble may occupy most of the pane. Its exterior margins, rather
     # than the whole crop, provide the background colour in that case.
@@ -98,7 +119,7 @@ def extract(image, blocks, rect, max_messages=12):
             l,t,r,bot = box
             if l <= sx < r and t <= sy < bot and np.max(np.abs(color-known_color)) <= 6:
                 return box, known_color
-        mask = np.max(np.abs(crop-color), axis=2) <= 6
+        mask = _near_color(crop, color, 6)
         found = component(mask, sx, sy, w*h*.85)
         if found is None: return None
         l, t, r, bot, area = found
@@ -146,7 +167,7 @@ def extract(image, blocks, rect, max_messages=12):
             color = crop[sy,sx]
             contrast = np.max(np.abs(color-background))
             if np.ptp(color) > 16 or not 8 <= contrast <= 120: continue
-            mask = np.max(np.abs(crop-color),axis=2) <= 3
+            mask = _near_color(crop, color, 3)
             found = component(mask,sx,sy,w*h*.02)
             if found is None: continue
             l,t,r,bot,area = found
@@ -312,10 +333,6 @@ def recover_numeric_bubbles(image, blocks, rect):
     Vision can omit isolated digits in a full chat image. Never infer sequences or
     convert lookalike letters to numbers; retain only explicit digits at Vision confidence >= 0.5.
     """
-    # 快速前置判断:只在「已识别 blocks 全是长文本且可能有紧凑数字气泡」时才扫描
-    # (省 ~130ms/次)。如果已识别到短 block(0-2 字符)且包含数字,说明 Vision 没漏。
-    if any(len(b.text.strip()) <= 2 and any(c.isdigit() for c in b.text) for b in blocks):
-        return blocks
     from perception import ocr_image
     rgb = pixels(image)
     H, W = rgb.shape[:2]
@@ -323,16 +340,23 @@ def recover_numeric_bubbles(image, blocks, rect):
     x0, y0 = round(rx*W), round(ry*H)
     crop = rgb[y0:round((ry+rh)*H), x0:round((rx+rw)*W)].astype(np.int16)
     h, w = crop.shape[:2]
+    if not h or not w:
+        return blocks
     background = np.median(crop.reshape(-1, 3), axis=0)
-    colors, counts = np.unique(crop[::4, ::4].reshape(-1, 3), axis=0, return_counts=True)
+    # Packed RGB sorts in the same lexicographic order as three-channel rows.
+    sample = crop[::4, ::4].astype(np.uint32)
+    packed = (sample[..., 0] << 16) | (sample[..., 1] << 8) | sample[..., 2]
+    palette, counts = np.unique(packed, return_counts=True)
+    top = palette[np.argsort(counts)[-6:]]
+    colors = np.column_stack((top >> 16, (top >> 8) & 255, top & 255)).astype(np.int16)
     # 第二层:候选颜色里如果没有符合数字气泡特征的(中性灰、对比度 7-65),提前退
-    candidates = [c for c in colors[np.argsort(counts)[-6:]]
+    candidates = [c for c in colors
                   if np.ptp(c) <= 12 and 7 <= np.max(np.abs(c-background)) <= 65]
     if not candidates:
         return blocks
     recovered: list[TextBlock] = []
     for color in candidates:
-        mask = np.max(np.abs(crop-color), axis=2) <= 4
+        mask = _near_color(crop, color, 4)
         for sy, sx in np.argwhere(mask[::4, ::4])*4:
             if not mask[sy, sx]: continue
             found = component(mask, int(sx), int(sy), w*h*.35)

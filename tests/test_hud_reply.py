@@ -34,7 +34,6 @@ def build_app():
 
 class HudReplyTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch('input_region.locate_visual_input', return_value=None))
         self.h = h = Harness()
         HUD['read_conversation'].reset_mock()
         HUD['read_conversation'].side_effect = None
@@ -156,18 +155,26 @@ class HudReplyTests(unittest.TestCase):
         self.assertIsNone(self.h._input_target['box'])
         self.assertEqual(self.h._reply_key[:3], ('wechat', 'chat', '下午开会'))
 
-    def test_foreground_change_during_input_signature_discards_read(self):
+    def test_foreground_change_during_input_locate_discards_read(self):
         def switch_foreground(*args):
             self.h._set_foreground_state(None)
-            return 'stale-signature'
+            return {'box': None}
 
-        with patch.object(HUD['fill'], 'locate_input', return_value={'box': None}), \
-             patch('input_region.locate_visual_input', return_value=(1, 2, 3, 4)), \
-             patch('visual_fill.chat_signature', side_effect=switch_foreground):
+        with patch.object(HUD['FAKE_APP'], 'locate_input', side_effect=switch_foreground), \
+             patch('perception.capture_window') as capture:
             self.incoming()
+            capture.assert_not_called()
         self.assertIsNone(self.h._input_target)
         self.assertIsNone(self.h._reply_key)
         self.assertIsNone(self.h._pregen_req)
+
+    def test_visual_fallback_reuses_frame_input_rect_without_extra_capture(self):
+        with patch.object(HUD['FAKE_APP'], 'locate_input', return_value={'box': None}), \
+             patch('perception.capture_window') as capture:
+            self.incoming()
+            capture.assert_not_called()
+        self.assertIsNotNone(self.h._input_target)
+        self.assertNotIn('chat_signature', self.h._input_target)
 
     def test_switch_short_titles_with_same_message_invalidates_old_reply(self):
         titles = [extract_chat_title([block(name, .40, .94, .10, .025)])
@@ -864,6 +871,27 @@ class HudReplyTests(unittest.TestCase):
         warm_capture.warm.assert_called_once()
         ax_qq.warm.assert_called_once()
 
+    def test_warm_apps_skips_disabled_and_already_warmed_apps(self):
+        warm_wechat = SimpleNamespace(key='wechat', display_name='微信', warm=Mock(return_value=5.0))
+        warm_qq = SimpleNamespace(key='qq', display_name='QQ', warm=Mock(return_value=None))
+        with patch.dict(HUD, {'APPS': (warm_wechat, warm_qq),
+                              'is_app_enabled': lambda key: key == 'qq'}):
+            self.h._warm_apps()
+            self.h._warm_apps()
+        warm_wechat.warm.assert_not_called()
+        warm_qq.warm.assert_called_once()
+
+    def test_configure_enabled_apps_hides_disabled_foreground_app(self):
+        self.h._app = HUD['FAKE_APP']
+        self.h._reply_key = ('wechat', 'chat', '下午开会')
+        with patch.dict(HUD, {'is_app_enabled': lambda key: False,
+                              'enabled_apps': lambda: ()}):
+            self.h.configure_enabled_apps()
+        self.flush()
+        self.assertIsNone(self.h._app)
+        self.assertIsNone(self.h._reply_key)
+        self.h.applyForegroundHidden_.assert_called_once_with('聊天应用不在前台')
+
     def test_qq_missing_accessibility_gates_reads(self):
         ax_app = build_app()
         HUD['frontmost_app'].return_value = ax_app
@@ -887,12 +915,10 @@ class HudReplyTests(unittest.TestCase):
         }
         HUD['frontmost_app'].return_value = ax_app
 
-        with patch('visual_fill.chat_signature') as sig, \
-                patch('input_region.locate_visual_input') as lvi:
+        with patch('perception.capture_window') as capture:
             self.h._work_inner()
 
-            sig.assert_not_called()
-            lvi.assert_not_called()
+            capture.assert_not_called()
 
         HUD['screen_capture_ok'].assert_not_called()
         self.assertIsNotNone(self.h._input_target)
@@ -983,6 +1009,65 @@ class HudReplyTests(unittest.TestCase):
         self.assertIsNone(self.h._last_full)
         self.h.applyReplyUpdate_((old_epoch, 'applyError:', 'late result'))
         self.h.applyError_.assert_not_called()
+
+    def test_per_chat_tone_memory_and_global_defaults(self):
+        styles = HUD['styles']
+        with tempfile.TemporaryDirectory() as directory:
+            store = chat_context.Conversations(Path(directory) / 'chats.json')
+            self.h.conversations = store
+            self.h._chat_title = ''
+            self.h._dds = []
+            self.h._regenerate = Mock()
+
+            # 1. 新会话使用全局默认话术
+            with patch.object(styles.userconfig, 'get',
+                              side_effect=lambda k: '稳如老狗,夸夸,不用' if k == styles.DEFAULT_SLOTS_VAR else ''):
+                self.read([block('你好', .40, .60, .15)], title='张三')
+                self.flush()
+                self.assertEqual(self.h.slot_tones, ['稳如老狗', '夸夸', '不用'])
+
+                # 2. 在张三的聊天里切换话术 -> 自动按张三单独记忆
+                fake_dds = [Mock(titleOfSelectedItem=Mock(return_value=t))
+                            for t in ('狗头军师', '狗头军师·会撩', '不用')]
+                self.h._dds = fake_dds
+                self.h._chat_title = '张三'
+                self.h.toneChanged_(None)
+                self.assertEqual(store.tones('张三'), ['狗头军师', '狗头军师·会撩', '不用'])
+                # 清空历史不丢话术记忆
+                store.clear_history('张三')
+                self.assertEqual(store.tones('张三'), ['狗头军师', '狗头军师·会撩', '不用'])
+
+                # 3. 切到没有记忆的新会话李四 -> 回到全局默认
+                self.h._dds = []
+                self.read([block('开会吗', .40, .60, .15)], title='李四')
+                self.flush()
+                self.assertEqual(self.h.slot_tones, ['稳如老狗', '夸夸', '不用'])
+
+                # 4. 切回张三 -> 恢复张三记忆的话术（且预生成直接拿到张三的话术）
+                self.read([block('晚上吃啥', .40, .60, .15)], title='张三')
+                self.flush()
+                self.assertEqual(self.h.slot_tones, ['狗头军师', '狗头军师·会撩', '不用'])
+                self.assertEqual(self.h._pregen_req[2], ('狗头军师', '狗头军师·会撩', '不用'))
+
+                # 5. 重置张三的话术记忆 -> 恢复跟随全局默认
+                self.h.reset_chat_tones('张三')
+                self.flush()
+                self.assertIsNone(store.tones('张三'))
+                self.assertEqual(self.h.slot_tones, ['稳如老狗', '夸夸', '不用'])
+
+            # 6. 全局默认变化时：未单独记忆的会话立即跟随，已有记忆的会话保持独立
+            store.save_tones('王五', ['理科直男', '不用', '不用'])
+            with patch.object(styles.userconfig, 'get',
+                              side_effect=lambda k: '高情商话术,职场黑话,不用' if k == styles.DEFAULT_SLOTS_VAR else ''):
+                self.h._chat_title = '李四'
+                self.h.configure_tones()
+                self.flush()
+                self.assertEqual(self.h.slot_tones, ['高情商话术', '职场黑话', '不用'])
+
+                self.h._chat_title = '王五'
+                self.h.configure_tones()
+                self.flush()
+                self.assertEqual(self.h.slot_tones, ['理科直男', '不用', '不用'])
 
 
 if __name__ == '__main__':

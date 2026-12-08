@@ -93,6 +93,7 @@ echo "uv $*" >> "$TRACE"
 case "$1" in
     --version) echo 'uv 0.0.fixture' ;;
     sync)
+        [ "${SCENARIO:-}" != sync-fails ] || exit 42
         mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
         cp "$FIXTURE_ROOT/python" "$UV_PROJECT_ENVIRONMENT/bin/python"
         chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python" ;;
@@ -106,7 +107,7 @@ def write(path, content):
     path.write_text(content, encoding="utf-8", newline="\n")
 
 
-def run_launcher(scenario, source=False, context_env=None):
+def run_launcher(scenario, source=False, context_env=None, installed_version=None):
     with tempfile.TemporaryDirectory(prefix="jev-bootstrap-") as td:
         root = Path(td)
         build = (ROOT / "packaging/build_app.sh").read_text(encoding="utf-8")
@@ -130,6 +131,11 @@ def run_launcher(scenario, source=False, context_env=None):
         write(root / "installer", INSTALLER)
         write(root / "uv", UV)
         write(root / "python", '#!/bin/sh\n' + CONTEXT_PROBE + 'echo app-started >> "$TRACE"\n')
+        if installed_version:
+            interpreter = root / "home/Library/Application Support/jev-jarvis/venv/bin/python"
+            write(interpreter, '#!/bin/sh\nif [ "$1" = -c ]; then echo ' + installed_version
+                  + '; else echo partial-env-started >> "$TRACE"; exit 5; fi\n')
+            interpreter.chmod(0o755)
         target = "source/start.command" if source else "jev test.app/Contents/Resources/launcher.zsh"
         env = dict(os.environ, SCENARIO=scenario)
         if context_env is not None:
@@ -146,6 +152,35 @@ def run_launcher(scenario, source=False, context_env=None):
 
 
 class BootstrapRegression(unittest.TestCase):
+    def test_existing_python_does_not_mean_locked_dependencies_are_ready(self):
+        for version in ('3.12', '3.11'):
+            for scenario in ('success', 'sync-fails'):
+                with self.subTest(version=version, scenario=scenario):
+                    result, trace, log = run_launcher(scenario, installed_version=version)
+                    self.assertIn('uv sync --frozen', trace)
+                    self.assertNotIn('partial-env-started', trace)
+                    if scenario == 'success':
+                        self.assertEqual(result.returncode, 0, log)
+                        self.assertIn('app-started', trace)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn('app-started', trace)
+
+    def test_architecture_guard_distinguishes_native_intel_and_rosetta(self):
+        script = """uname() { echo "$FIXTURE_ARCH"; }
+sysctl() { echo "$FIXTURE_TRANSLATED"; }
+source "$1"
+jev_check_arch || { echo "$JEV_ARCH_ERROR"; exit 1; }
+"""
+        for arch, translated, reason in [('arm64', '', ''), ('x86_64', '0', 'Apple Silicon'),
+                                         ('x86_64', '1', 'Rosetta')]:
+            with self.subTest(arch=arch, translated=translated):
+                result = subprocess.run([SHELL, '-c', script, 'fixture', str(ROOT/'packaging/bootstrap_uv.sh')],
+                                        env=dict(os.environ, FIXTURE_ARCH=arch, FIXTURE_TRANSLATED=translated),
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, int(bool(reason)))
+                self.assertIn(reason, result.stdout)
+
     def test_context_file_values_are_not_misclassified_as_external_environment(self):
         for source in (False, True):
             for overrides, expected in [({}, 'unset:unset'),

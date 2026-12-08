@@ -15,7 +15,7 @@ Design notes
     Appearance stays pinned to Aqua so labels and controls keep the same tested contrast.
   * 「填入」 is dispatched through the per-app adapter layer (src/apps/) into the current
     chat app's input box (OCR path: accessibility writes via src/fill.py; text path: AX value-set
-    with a keyboard-events fallback). No clipboard, and nothing is ever sent. It needs
+    with a keyboard-events fallback). The OCR adapter can copy for manual paste. It needs
     the Accessibility permission; when that is missing the HUD asks for it and reports
     the failure.
 """
@@ -74,9 +74,17 @@ from perception import (  # noqa: E402
     screen_capture_ok,
     request_screen_capture,
 )
-from apps.registry import APPS, UNKNOWN, frontmost_app  # noqa: E402  按前台 App 分发（各支持平台）
+from apps.registry import (  # noqa: E402  按前台 App 分发（各支持平台）
+    APPS,
+    UNKNOWN,
+    app_label,
+    enabled_apps,
+    frontmost_app,
+    is_app_enabled,
+)
 import judge  # noqa: E402  (model_cached / model_disk_usage: the #38 onboarding + settings)
-from judge import LowMemoryError, ModelNotDownloadedError, make_judge  # noqa: E402
+from judge import (CloudJudgeError, LowMemoryError, ModelNotDownloadedError,  # noqa: E402
+                   make_judge)
 from generate import BUILTIN_SOURCE, Generator, load_credentials  # noqa: E402
 import styles  # noqa: E402
 import fill  # noqa: E402
@@ -228,12 +236,11 @@ class HudController(NSObject):
         self._normal_status = (IDLE_STATUS, PALETTE["muted"])
         self._model_status = None
         self.generator = Generator()
-        # 话术: per-slot tone selection. A slot on 不用 contributes no request and no rows,
-        # so the panel is exactly as tall as the groups actually in use.
-        self.slot_tones = list(styles.DEFAULT_SLOTS) + [styles.NONE_LABEL]
-        self.slot_tones = self.slot_tones[:styles.MAX_SLOTS]
-        while len(self.slot_tones) < styles.MAX_SLOTS:
-            self.slot_tones.append(styles.NONE_LABEL)
+        # 话术: per-slot tone selection. Starts from global defaults (JEV_DEFAULT_TONES),
+        # and switches to each chat's remembered selection when a conversation is opened.
+        # A slot on 不用 contributes no request and no rows, so the panel is exactly as tall
+        # as the groups actually in use.
+        self.slot_tones = styles.default_slots()
         self._dds: list = []
         self._dd_boxes: list = []       # the flat fields the dropdowns are drawn into
         self._group_boxes: list = []    # translucent surfaces behind active tone groups
@@ -279,7 +286,7 @@ class HudController(NSObject):
         # glm-4-flash-class pricing, and superseded results are never consumed.
         self._pregen_req = None              # (text, context, tones tuple, reply epoch)
         self._pregen_result = None           # (text, tones, gen dict, reply epoch)
-        self._pregen_running = False         # a pre-generation request is in flight
+        self._pregen_running = None          # (text, tones, reply epoch) of the in-flight call
         self._pregen_event = threading.Event()
         threading.Thread(target=self._pregen_loop, daemon=True).start()
         self._burst_left = BURST_READS       # short-cadence reads left after a change
@@ -543,7 +550,7 @@ class HudController(NSObject):
             pop.setBordered_(False)          # <- no bezel, no accent-coloured chevron
             # the one discoverability aid the flat field gets: grey-on-grey reads as text,
             # a tooltip costs nothing visually and answers "can I click this?"
-            pop.setToolTip_("点这里换话术（每种一组，各出 2 条）")
+            pop.setToolTip_(f"点这里换话术（每种一组，各出 {styles.PER_TONE} 条；按当前聊天单独记忆）")
             pop.setFont_(NSFont.boldSystemFontOfSize_(TONE_DD_FONT))
             pop.setContentTintColor_(PALETTE["text"])
             pop.addItemsWithTitles_(tone_items)
@@ -804,10 +811,7 @@ class HudController(NSObject):
         self._foreground_epoch += 1
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._reply_key = None
-        self.last_seen = self.analyzed_text = None
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._reset_reply_target()
         self._fingerprint = self._last_full = self._layout_key = None
         self._empty_frame_since = None
         self._input_target = self._input_window = None
@@ -881,6 +885,11 @@ class HudController(NSObject):
             alert = AppKit.NSAlert.alloc().init()
             alert.setMessageText_("无法读取配置文件，请检查文件权限。")
             alert.runModal()
+        except Exception as exc:
+            _log(f"打开设置窗口失败 {type(exc).__name__}: {exc}")
+            alert = AppKit.NSAlert.alloc().init()
+            alert.setMessageText_(f"无法打开设置窗口（{type(exc).__name__}），请重启应用后重试。")
+            alert.runModal()
 
     @objc.python_method
     def _make_surface(self, radius: float, color: NSColor,
@@ -920,8 +929,8 @@ class HudController(NSObject):
             if border is not None:
                 layer.setBorderColor_(border.CGColor())
         for button in self._appearance_buttons:
-            if button is self.settings_button or button is self.calibration_button:
-                continue  # the gear stays an unboxed icon
+            if button in (self.settings_button, self.calibration_button, self.ignore_button):
+                continue  # header icons stay unboxed
             button.layer().setBackgroundColor_(adapted(PALETTE["row"]).CGColor())
             button.layer().setBorderColor_(adapted(PALETTE["edge"]).CGColor())
         self.panel.contentView().setNeedsDisplay_(True)
@@ -1119,26 +1128,24 @@ class HudController(NSObject):
         for slot in range(styles.MAX_SLOTS):
             for row in range(styles.PER_TONE):
                 if (slot, row) not in wanted and self._slot_active(slot):
-                    r = self._rows[slot][row]
-                    r["prob"].setStringValue_("")
-                    r["text"].setStringValue_("")
-                    self._set_progress(slot, row, None)
-                    for c in self._row_controls(slot, row):
-                        c.setHidden_(True)
-                    self.cand_texts[slot * styles.PER_TONE + row] = None
+                    self._clear_candidate_row(slot, row)
         self._relayout()
 
     @objc.python_method
     def _clear_candidates(self):
         for slot in range(styles.MAX_SLOTS):
             for row in range(styles.PER_TONE):
-                r = self._rows[slot][row]
-                r["prob"].setStringValue_("")
-                r["text"].setStringValue_("")
-                self._set_progress(slot, row, None)
-                for c in self._row_controls(slot, row):
-                    c.setHidden_(True)
-                self.cand_texts[slot * styles.PER_TONE + row] = None
+                self._clear_candidate_row(slot, row)
+
+    @objc.python_method
+    def _clear_candidate_row(self, slot, row):
+        r = self._rows[slot][row]
+        r["prob"].setStringValue_("")
+        r["text"].setStringValue_("")
+        self._set_progress(slot, row, None)
+        for c in self._row_controls(slot, row):
+            c.setHidden_(True)
+        self.cand_texts[slot * styles.PER_TONE + row] = None
 
     @objc.python_method
     def _display_height(self) -> float:
@@ -1261,15 +1268,21 @@ class HudController(NSObject):
             self._render("status", f"填入失败：{reason}", PALETTE["red"])
 
     def toneChanged_(self, sender):
-        """A 话术 dropdown moved: the verdict is still valid, only the writing changes."""
+        """A 话术 dropdown moved: remember it for this chat and re-generate."""
         picked = [p.titleOfSelectedItem() or styles.NONE_LABEL for p in self._dds]
         if picked == self.slot_tones:
             return
         self.slot_tones = picked
+        title = getattr(self, "_chat_title", "") or ((self._last_full or {}).get("chat_title") or "")
+        if title and getattr(self, "conversations", None) is not None:
+            with self._context_lock:
+                try:
+                    self.conversations.save_tones(title, picked)
+                except (OSError, ValueError) as exc:
+                    _log(f"保存会话话术记忆失败: {type(exc).__name__}")
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._clear_prework()
         if not self.analyzed_text:
             self.last_seen = None
         # the panel is sized by how many slots are in use, so re-lay-out *before* the new
@@ -1381,7 +1394,7 @@ class HudController(NSObject):
                  + (f" · 失败: {'; '.join(failed)}" if failed else ""))
             payload = self._payload_from_gen(gen)
             if payload is None:
-                err = "服务未返回可用候选，请检查模型设置"
+                err = (gen.get("error") or "").strip() or "服务未返回可用候选，请检查模型设置"
                 _log(f"换话术无可用候选: {err}")
                 self._push("applyError:", f"候选生成失败: {err}")
                 return
@@ -1406,7 +1419,7 @@ class HudController(NSObject):
             gen = self.generator.generate(chat_context.model_message(text, context), intent, slot_tones, context)
             payload = self._payload_from_gen(gen)
             if payload is None:
-                err = "服务未返回可用候选，请检查模型设置"
+                err = (gen.get("error") or "").strip() or "服务未返回可用候选，请检查模型设置"
                 _log(f"重新生成无可用候选: {err}")
                 self._push("applyError:", f"重新生成失败: {err}")
                 return
@@ -1436,20 +1449,19 @@ class HudController(NSObject):
         return "候选回复 · 排序中…" if pending else "候选回复（按合适度排序）"
 
     def applyTones_(self, payload):
-        if not self._payload_current(payload):
-            return
-        self._set_candidate_header(self._cand_header(payload))
-        total = sum(len(items) for _s, _t, items in payload)
-        self._render("status", f"已换话术 · {total} 条", PALETTE["muted"])
-        self._render_groups(payload)
+        self._show_refreshed_candidates(payload, "已换话术")
 
     def applyRegenerated_(self, payload):
+        self._show_refreshed_candidates(payload, "已重新生成")
+
+    @objc.python_method
+    def _show_refreshed_candidates(self, payload, status):
         if not self._payload_current(payload):
             return
         self._set_candidate_header(self._cand_header(payload))
         total = sum(len(items) for _s, _t, items in payload)
         self._render_groups(payload)
-        self._render("status", f"已重新生成 · {total} 条", PALETTE["muted"])
+        self._render("status", f"{status} · {total} 条", PALETTE["muted"])
 
     # ------------------------------------------------------------ controls
     def regenerateReply_(self, sender):
@@ -1492,10 +1504,7 @@ class HudController(NSObject):
         self._paused = not self._paused
         self.pause_item.setTitle_("继续读屏" if self._paused else "暂停读屏")
         if self._paused:
-            self._prejudge_req = None        # a paused app judges nothing further
-            self._prejudge_result = None
-            self._pregen_req = None          # …and generates nothing further
-            self._pregen_result = None
+            self._clear_prework()
             if self._ov_panel.isVisible():   # frozen boxes would lie about "realtime"
                 self._ov_panel.orderOut_(None)
             self._render("status", "已暂停 · 不再读屏", PALETTE["amber"])
@@ -1532,10 +1541,7 @@ class HudController(NSObject):
             return
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._prejudge_req = None      # "re-analyze" means re-run, not reuse the pre-judge
-        self._prejudge_result = None
-        self._pregen_req = None        # …and not reuse the early generation either
-        self._pregen_result = None
+        self._clear_prework()
         self.last_seen = None
         self.analyzed_text = None
         self._stream_rows = {}
@@ -1622,11 +1628,7 @@ class HudController(NSObject):
         self._app = app
         self._foreground_epoch += 1
         self._reply_epoch += 1
-        self._reply_key = None
-        self.last_seen = None
-        self.analyzed_text = None
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._reset_reply_target()
         self._gen_epoch += 1
         self._fingerprint = None
         self._last_full = None
@@ -1640,6 +1642,7 @@ class HudController(NSObject):
         self._read_fail_since = None
         self._read_fail_hidden = False
         self._empty_frame_since = None
+        self._ignored_painted = False
 
         if app is None:
             _log("前台切换 · 聊天应用离开前台，隐藏面板并清空旧结果")
@@ -1785,11 +1788,7 @@ class HudController(NSObject):
                 # Retire every reply callback before hiding; otherwise an in-flight
                 # generation from the last visible frame could call _show() again.
                 self._reply_epoch += 1
-                self._reply_key = None
-                self.last_seen = None
-                self.analyzed_text = None
-                self._prejudge_req = self._prejudge_result = None
-                self._pregen_req = self._pregen_result = None
+                self._reset_reply_target()
                 self._gen_epoch += 1
                 self._fingerprint = None
                 self._last_full = None
@@ -1834,15 +1833,21 @@ class HudController(NSObject):
             # the settle/analyze gate below still runs every read; an unchanged frame
             # just skips re-deriving the messages it would act on
             res = self._last_full
-        elif (not res.get("manual_calibration") and not res.get("n_blocks")
+        elif (app.needs_screen_capture and not res.get("manual_calibration")
+              and not res.get("input_unresolved") and not res.get("n_blocks")
               and not res["messages"] and self._last_full is not None
-              and self._last_full.get("messages")):
+              and self._last_full.get("messages")
+              and self._last_full["window"]["wid"] == live_window["wid"]
+              and self._last_full.get("layout") == res.get("layout")
+              and (not res.get("chat_title") or res["chat_title"] == self._last_full.get("chat_title"))):
             # Transient empty frame (#58): the window is still enumerated and the capture
             # succeeded, but OCR returned 0 blocks (4.x redraw glitch). Reuse the
             # last good read so the settle gate keeps its target and timer. Entering the
             # streak retires in-flight workers once (a candidate computed for a vanished
             # message must never surface) but keeps the reply target and re-arms both
             # prework halves at the new epoch, so the settle path stays the fast one.
+            # Retry OCR during the grace period, even if the blank pixels stay still.
+            self._fingerprint = None
             now_mono = time.monotonic()
             if (self._empty_frame_since is not None
                     and now_mono - self._empty_frame_since > EMPTY_FRAME_REUSE_S):
@@ -1883,9 +1888,7 @@ class HudController(NSObject):
             self._input_target = None
             editor = getattr(self, "_input_calibration", None)
             if editor is not None and self._input_calibration_wid == res['window']['wid']:
-                from visual_fill import chat_signature
                 rect = editor.screen_rect(res['window'])
-                signature_rect = self._calibration.screen_rect(res['window'])
                 # 校准模式同样优先 AX 定位：定位到就走 AX 写入（快、不覆盖剪贴板），
                 # 定位不到才回退校准框 + 复制兜底。节流期内沿用上次结果，避免 box 抖动；
                 # AX 不可用是稳态，失败后 3s 才重试，成功后 1s 刷新（与下方 AX 路径同频）。
@@ -1900,8 +1903,7 @@ class HudController(NSObject):
                         self._calib_ax_next = now_calib + 3.0
                 ax_box, ax_rect = getattr(self, "_calib_ax_target", None) or (None, None)
                 self._input_target = dict(box=ax_box,rect=ax_rect,window=dict(res['window']),
-                    visual_rect=rect,manual_region=editor,signature_rect=signature_rect,
-                    chat_signature=chat_signature(res['window'],signature_rect),
+                    visual_rect=rect,manual_region=editor,
                     app=app.key,   # 填入前复核：手动校准目标同样必须带归属标记（#105）
                     reason="手动校准输入区" if ax_box is None else "手动校准输入区 · AX 可写")
             self._input_window = dict(res["window"])
@@ -1922,14 +1924,8 @@ class HudController(NSObject):
             }
             target["app"] = app.key   # 填入前复核：目标必须属于当前 App
             if target["box"] is None and app.needs_screen_capture:
-                # 视觉后备要截图/OCR，只有走屏幕采集的 App 才允许进入；
-                # 文本接口路径绝不截图——box 为 None 就让它保持 None（填入按钮报原因）。
-                from input_region import locate_visual_input
-                target["visual_rect"] = (res.get("input_rect")
-                                         or locate_visual_input(res["window"]))
-                if target["visual_rect"]:
-                    from visual_fill import chat_signature
-                    target["chat_signature"] = chat_signature(res["window"], target["visual_rect"])
+                # 当前帧的输入区同时供检测框和手动粘贴兜底使用。
+                target["visual_rect"] = res.get("input_rect")
             if capture_foreground_epoch != self._foreground_epoch:
                 self._next_read_ts = time.time() + FAST_TICK
                 return
@@ -1940,20 +1936,33 @@ class HudController(NSObject):
             self.reload_conversations()
             chat_title = res.get("chat_title") or ""
             ignored = self._chat_is_ignored(chat_title)
+            title_changed = chat_title != getattr(self, "_painted_title", None)
             # Repaint whenever the chat changes, not only on a fresh frame: a chat with
             # nothing readable yet never produces one, and the header then kept the previous
             # chat's switch and status, so a brand-new chat looked already ignored.
-            if chat_title != getattr(self, "_painted_title", None):
+            if title_changed:
                 self._painted_title = chat_title
                 self._push("applyChatState:", (chat_title, ignored))
+                if self.conversations is not None and not self.conversations.error:
+                    target_tones = self._tones_for_chat(chat_title)
+                    if list(target_tones) != list(self.slot_tones):
+                        self.slot_tones = list(target_tones)
+                        self._pregen_req = self._pregen_result = None
+                        self._push("applySlotTones:", list(target_tones))
             if ignored:
                 # Nothing about an ignored chat is stored or paid for: no history write,
-                # no judge call, no generation.
+                # no judge call, no generation. Retire any previous chat's state and push
+                # applyIgnored_ so stale message/candidates never stay on screen.
                 self._observed_messages, self._observed_offset = [], 0
-                self._reply_key = None
-                self._prejudge_req = self._prejudge_result = None
-                self._pregen_req = self._pregen_result = None
+                if self._reply_key is not None or self.last_seen is not None or self.analyzed_text is not None:
+                    self._reply_epoch += 1
+                    self._gen_epoch += 1
+                self._reset_reply_target()
+                if title_changed or fresh_frame or not getattr(self, "_ignored_painted", False):
+                    self._ignored_painted = True
+                    self._push("applyIgnored:", chat_title)
                 return
+            self._ignored_painted = False
             if capture_context_version != self._context_version:
                 self._fingerprint = None
                 self._last_full = None
@@ -2001,11 +2010,7 @@ class HudController(NSObject):
             self._active_context = context
             if key != self._reply_key:
                 self._reply_epoch += 1
-                self._reply_key = key
-                self.last_seen = None
-                self.analyzed_text = None
-                self._prejudge_req = self._prejudge_result = None
-                self._pregen_req = self._pregen_result = None
+                self._reset_reply_target(key)
                 self._gen_epoch += 1
 
             # 检测框已在 observe/上下文之前推送过（见上方注释）：一轮读屏只画一次，
@@ -2090,6 +2095,19 @@ class HudController(NSObject):
                 self._last_skip_reason = None
 
     @objc.python_method
+    def _reset_reply_target(self, key=None):
+        with self._context_lock:
+            self._reply_key = key
+            self.last_seen = self.analyzed_text = None
+            self._clear_prework()
+
+    @objc.python_method
+    def _clear_prework(self):
+        with self._context_lock:
+            self._prejudge_req = self._prejudge_result = None
+            self._pregen_req = self._pregen_result = None
+
+    @objc.python_method
     def _enqueue_prework(self, newest, context, prev_text):
         """Queue the prejudge + pregen halves at the current reply epoch (latest-wins).
 
@@ -2099,14 +2117,15 @@ class HudController(NSObject):
         dropdown click during the window invalidates the result at consumption time
         (checked in _take_pregen).
         """
-        self._prejudge_req = (newest.text, context,
-                              newest.sender, prev_text, self._reply_epoch)
-        self._prejudge_result = None
-        self._prejudge_event.set()
-        self._pregen_req = (newest.text, context,
-                            tuple(self.slot_tones), self._reply_epoch)
-        self._pregen_result = None
-        self._pregen_event.set()
+        with self._context_lock:
+            self._prejudge_req = (newest.text, context,
+                                  newest.sender, prev_text, self._reply_epoch)
+            self._prejudge_result = None
+            self._prejudge_event.set()
+            self._pregen_req = (newest.text, context,
+                                tuple(self.slot_tones), self._reply_epoch)
+            self._pregen_result = None
+            self._pregen_event.set()
 
     @objc.python_method
     def _run_analysis(self, newest, msgs, prev_text: str):
@@ -2134,9 +2153,10 @@ class HudController(NSObject):
         while True:
             try:
                 self._prejudge_event.wait()
-                self._prejudge_event.clear()
-                req = self._prejudge_req
-                self._prejudge_req = None
+                with self._context_lock:
+                    self._prejudge_event.clear()
+                    req = self._prejudge_req
+                    self._prejudge_req = None
                 if req is None:
                     continue
                 text, context, sender, prev, epoch = req
@@ -2182,30 +2202,30 @@ class HudController(NSObject):
         while True:
             try:
                 self._pregen_event.wait()
-                self._pregen_event.clear()
-                req = self._pregen_req
-                self._pregen_req = None
-                if req is None:
-                    continue
-                text, context, tones, epoch = req
-                self.reload_conversations()
-                if self._paused or text != self.last_seen or epoch != self._reply_epoch:
-                    continue          # superseded while queued: only the newest text counts
-                self._pregen_running = True
+                with self._context_lock:
+                    self._pregen_event.clear()
+                    req = self._pregen_req
+                    self._pregen_req = None
+                    if req is None:
+                        continue
+                    text, context, tones, epoch = req
+                    self.reload_conversations()
+                    if self._paused or text != self.last_seen or epoch != self._reply_epoch:
+                        continue
+                    self._pregen_running = (text, tones, epoch)
                 gen = None
                 try:
                     gen = self.generator.generate(chat_context.model_message(text, context), "", list(tones), context)
                 except Exception:
                     gen = None        # a failed early run just means the settle path regenerates
-                # store BEFORE clearing _pregen_running, so _take_pregen never observes
-                # "not running" without the result already visible
-                self.reload_conversations()
-                if (gen is not None and not self._paused and text == self.last_seen
-                        and epoch == self._reply_epoch):
-                    self._pregen_result = (text, tones, gen, epoch)
-                self._pregen_running = False
+                with self._context_lock:
+                    self.reload_conversations()
+                    if (gen is not None and not self._paused and text == self.last_seen
+                            and epoch == self._reply_epoch):
+                        self._pregen_result = (text, tones, gen, epoch)
+                    self._pregen_running = None
             except Exception:
-                self._pregen_running = False
+                self._pregen_running = None
 
     @objc.python_method
     def _take_pregen(self, text: str, tones: tuple) -> tuple[dict | None, float]:
@@ -2218,18 +2238,22 @@ class HudController(NSObject):
         hundred ms — still cheaper than a fresh call, and free of a second TLS handshake).
         """
         t0 = time.perf_counter()
-        deadline = time.time() + 30   # generation's own timeout; never wait longer
-        while time.time() < deadline:
-            if not self._reply_current():
-                return None, (time.perf_counter() - t0) * 1000
-            r = self._pregen_result
-            if (r is not None and r[0] == text and r[1] == tones
-                    and r[3] == self._reply_epoch):
-                self._pregen_result = None      # spent: each result is consumed exactly once
-                return r[2], (time.perf_counter() - t0) * 1000
-            if (not self._pregen_running
-                    and (self._pregen_req is None or self._pregen_req[0] != text)):
-                return None, (time.perf_counter() - t0) * 1000
+        while time.perf_counter() - t0 < 30:
+            with self._context_lock:
+                if not self._reply_current():
+                    break
+                key = (text, tones, self._reply_epoch)
+                r = self._pregen_result
+                if r is not None and (r[0], r[1], r[3]) == key:
+                    self._pregen_result = None
+                    return r[2], (time.perf_counter() - t0) * 1000
+                if self._pregen_running != key:
+                    # The settled worker can claim this request while the resident worker
+                    # is finishing an older chat. Only one of them can take the slot.
+                    req = self._pregen_req
+                    if req is not None and (req[0], req[2], req[3]) == key:
+                        self._pregen_req = None
+                    break
             time.sleep(0.03)
         return None, (time.perf_counter() - t0) * 1000
 
@@ -2297,10 +2321,7 @@ class HudController(NSObject):
         self._context_version += 1
         self._reply_epoch += 1
         self._gen_epoch += 1
-        self._reply_key = None
-        self.last_seen = self.analyzed_text = None
-        self._prejudge_req = self._prejudge_result = None
-        self._pregen_req = self._pregen_result = None
+        self._reset_reply_target()
         self._active_context = None
         self._observed_messages = None
         self._observed_offset = 0
@@ -2327,6 +2348,42 @@ class HudController(NSObject):
                 self._context_changed()
 
     @objc.python_method
+    def _tones_for_chat(self, title: str) -> list[str]:
+        """Return this chat's remembered tones, or global defaults when none are saved."""
+        saved = None
+        conversations = getattr(self, "conversations", None)
+        if title and conversations is not None and not conversations.error:
+            saved = conversations.tones(title)
+        return styles.resolve_slot_tones(saved)
+
+    @objc.python_method
+    def configure_tones(self):
+        """Apply updated global default tones and global tone prompts immediately."""
+        with self._context_lock:
+            styles.reload()
+            self.reload_conversations()
+            title = getattr(self, "_chat_title", "") or ((self._last_full or {}).get("chat_title") or "")
+            target = self._tones_for_chat(title)
+            self.slot_tones = list(target)
+            self._pregen_req = self._pregen_result = None
+        self._push("applySlotTones:", list(target))
+
+    @objc.python_method
+    def reset_chat_tones(self, title: str):
+        """Clear a chat's remembered tones so it falls back to global defaults."""
+        with self._context_lock:
+            self.reload_conversations()
+            if self.conversations is None:
+                raise OSError("会话存储不可用")
+            self.conversations.save_tones(title, None)
+            current = getattr(self, "_chat_title", "") or ((self._last_full or {}).get("chat_title") or "")
+            if current and self.conversations.resolve_title(current) == self.conversations.resolve_title(title):
+                target = styles.default_slots()
+                self.slot_tones = list(target)
+                self._pregen_req = self._pregen_result = None
+                self._push("applySlotTones:", list(target))
+
+    @objc.python_method
     def clear_history(self, title=None):
         with self._context_lock:
             self.reload_conversations()
@@ -2347,7 +2404,7 @@ class HudController(NSObject):
                 [chat_context.message_record(m) for m in msgs],
                 self._observed_offset + next(i for i, m in enumerate(msgs) if m is newest),
                 limit=self.context_limit,
-                background=store.data.get(title, {}).get('background', '') if store else "")
+                background=store.background(title) if store else "")
 
     @objc.python_method
     def _analyze(self, newest, msgs, prev_text: str = ""):
@@ -2392,6 +2449,12 @@ class HudController(NSObject):
                 # "TYPESAFE_API_KEY" line in half — README promises the hint.
                 _log(f"判断被拒 {type(e).__name__}")
                 self._push("applyError:", str(e))
+            except CloudJudgeError as e:
+                # Cloud failed AND the local fallback refused: the two halves are logged
+                # separately (the panel only has one clipped line) so the log alone says
+                # which side to fix. Retry is automatic, hence "稍后自动重试" in the text.
+                _log(f"判断失败 云端 {e.cloud_detail} · 本地 {e.local_detail}")
+                self._push("applyError:", str(e))
             except Exception as e:
                 _log(f"判断失败 {type(e).__name__}")
                 self._push("applyError:", f"判断失败: {type(e).__name__}")
@@ -2428,7 +2491,7 @@ class HudController(NSObject):
         intent = verdict["intent"] if verdict else ""
         payload = self._payload_from_gen(gen)
         if payload is None:
-            err = "服务未返回可用候选，请检查模型设置"
+            err = (gen.get("error") or "").strip() or "服务未返回可用候选，请检查模型设置"
             _log(f"生成无可用候选: {err}")
             self._push("applyError:", f"候选生成失败: {err}")
             return
@@ -2514,6 +2577,19 @@ class HudController(NSObject):
         self._chat_title = title
         self._show_ignore_button(title, bool(ignored))
 
+    def applySlotTones_(self, tones):
+        """Sync HUD tone dropdown choices and active slots on the main thread."""
+        items = styles.labels() + [styles.NONE_LABEL]
+        resolved = styles.resolve_slot_tones(tones)
+        self.slot_tones = list(resolved)
+        if getattr(self, "_dds", None):
+            for slot, pop in enumerate(self._dds):
+                pop.removeAllItems()
+                pop.addItemsWithTitles_(items)
+                pop.selectItemWithTitle_(self.slot_tones[slot])
+            if not getattr(self, "_collapsed", False):
+                self._relayout()
+
     def applyChat_(self, title):
         self._chat_title = title
         self._render("chat", title, PALETTE["accent"])
@@ -2529,12 +2605,18 @@ class HudController(NSObject):
 
     def applyIgnored_(self, title):
         self._chat_title = title
+        self._last_intent = ""
+        self._last_risk = 0.0
         self._render("chat", title, PALETTE["muted"])
         if not getattr(self, "_ignore_notice", False):
             # _render("status") overwrites _normal_status, so remember the real one first.
             self._status_before_ignore = getattr(self, "_normal_status", None)
             self._ignore_notice = True
         self._render("status", "已忽略此聊天 · 不读取、不判断、不生成", PALETTE["muted"])
+        for key in ("message", "sender", "intent", "confidence", "risk", "actions"):
+            self._render(key, "", PALETTE["muted"])
+        if hasattr(self, "_risk_dots"):
+            self._set_risk_scale(None)
         self._show_ignore_button(title, True)
         self._clear_candidates()
 
@@ -2558,22 +2640,26 @@ class HudController(NSObject):
         conversations = self.conversations
         if not title or conversations is None:
             return
-        try:
-            muted = conversations.set_muted(title, not conversations.is_muted(title))
-        except (OSError, ValueError) as exc:
-            self._push("applyError:", f"无法保存忽略状态：{exc}")
-            return
-        self._show_ignore_button(title, muted)
-        # Re-read this frame from scratch: turning it back on must not reuse the empty
-        # snapshot taken while it was ignored.
-        self._fingerprint = None
-        self._last_full = None
-        self._reply_key = None
+        with self._context_lock:
+            try:
+                muted = conversations.set_muted(title, not conversations.is_muted(title))
+            except (OSError, ValueError) as exc:
+                self._push("applyError:", f"无法保存忽略状态：{exc}")
+                return
+            # Re-read this frame from scratch: turning it back on must not reuse the empty
+            # snapshot taken while it was ignored.
+            self._reply_epoch += 1
+            self._gen_epoch += 1
+            self._fingerprint = None
+            self._last_full = None
+            self._reset_reply_target()
+            self._ignored_painted = muted
         if muted:
-            self._render("chat", title, PALETTE["muted"])
-            self._render("status", "已忽略此聊天 · 不读取、不判断、不生成", PALETTE["muted"])
-            self._clear_candidates()
+            self.applyIgnored_(title)
         else:
+            self._ignore_notice = False
+            self._status_before_ignore = None
+            self._show_ignore_button(title, False)
             self._render("chat", title, PALETTE["accent"])
             self._render("status", "已恢复读取 · 等下一帧…", PALETTE["muted"])
 
@@ -2808,10 +2894,29 @@ class HudController(NSObject):
 
     # --------------------------------------------------------------- warm-up
     @objc.python_method
+    def configure_enabled_apps(self):
+        """Apply updated JEV_ENABLED_APPS immediately without restarting."""
+        if self._app is not None and not is_app_enabled(self._app.key):
+            self._set_foreground_state(None)
+        warmed = getattr(self, "_warmed_apps", None) or set()
+        if any(getattr(a, "needs_screen_capture", False) and a.key not in warmed
+               for a in enabled_apps()):
+            threading.Thread(target=self._warm_apps, daemon=True).start()
+
+    @objc.python_method
     def _warm_apps(self):
-        """Pay each chat app's one-off read-path load (Vision for the OCR path; the text-interface path has none)."""
+        """Pay each enabled chat app's one-off read-path load (Vision for the OCR path; the text-interface path has none)."""
+        warmed = getattr(self, "_warmed_apps", None)
+        if warmed is None:
+            warmed = set()
+            self._warmed_apps = warmed
         for app in APPS:
+            key = getattr(app, "key", None)
+            if key is not None and (not is_app_enabled(key) or key in warmed):
+                continue
             ms = app.warm()
+            if key is not None:
+                warmed.add(key)
             if ms is None:
                 continue                  # 文本接口路径没有一次性加载
             if ms >= 0:
@@ -3017,10 +3122,12 @@ def main() -> None:  # pragma: no cover — GUI 启动粘合，只有真启动�
     # First line of every run: which backends are actually in play. Support requests
     # always need it, and it proves the log is live before the first message arrives.
     _base, _key, _model, _src, _api = load_credentials()
+    _enabled_names = "、".join(app_label(a) for a in enabled_apps()) or "无（全部停用）"
     _log(f"启动 · 判断层 "
          f"{'TypeSafe Jev' if userconfig.get('TYPESAFE_API_KEY') else '本地 decider-2b'}"
          f" · 生成层 {(_base + ' / ' + _model) if _key else '未配置（候选区会是空的）'}"
          + ("（内置默认）" if _src == BUILTIN_SOURCE else "")
+         + f" · 启用软件 {_enabled_names}"
          + (" · YOLO 框开" if controller._show_boxes else ""))
     if styles.REJECTED_TONES:
         # the dropdown silently missing a tone the user typed is a support ticket; say

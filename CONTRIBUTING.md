@@ -1,6 +1,6 @@
 # 贡献指南
 
-欢迎贡献！本仓库 CI 会自动跑离线回归（`tests/`），但读屏、判断 prompt、生成层这些 CI 覆盖不到的部分，**自测仍靠贡献者自己**，所以认领方式和自测要求请读完这一页。核心原则只有一条：**纯只读**——不注入、不 hook、不解密聊天数据。「填入」是唯一写动作：辅助功能（AX）写入优先；目标应用不提供输入控件时，显式点击「填入」可走视觉兼容路径（点击输入区 + 键盘事件，**不发送、不用剪贴板/Cmd+V、不覆盖草稿、OCR 读回确认**，见 README「输入区检测框与填入」）。任何破坏这条的改动不会被接受。
+欢迎贡献！本仓库 CI 会自动跑离线回归（`tests/`），但读屏、判断 prompt、生成层这些 CI 覆盖不到的部分，**自测仍靠贡献者自己**，所以认领方式和自测要求请读完这一页。核心原则只有一条：**纯只读**——不注入、不 hook、不解密聊天数据。「填入」是唯一写动作：辅助功能（AX）写入优先；目标应用不提供输入控件时，显式点击「填入」在截图识别路径复制候选，由用户自行粘贴；文本接口路径的后备仅向已确认焦点的编辑器键入，遇到已有草稿就停止（见 README「输入区检测框与填入」）。任何破坏这条的改动不会被接受。
 
 ## 开工前：先认领，再动手
 
@@ -54,9 +54,13 @@ CI 还带两道**覆盖率门禁**（2026-09 起）：
 
 ```bash
 uv run --locked --with coverage coverage run --source=src -m unittest discover -s tests
+uv run --locked --with coverage coverage run --append --source=src probe/settings_smoke.py
+uv run --locked --with coverage coverage run --append --source=src probe/calibration_smoke.py
 uv run --locked --with coverage coverage report --omit=src/judge_zh_test.py --fail-under="$(cat ci/coverage-min.txt)"
 uv run --locked --with coverage coverage xml --omit=src/judge_zh_test.py -o coverage.xml
 uv run --locked --with diff-cover diff-cover coverage.xml --compare-branch origin/master --fail-under=80
+uv run --locked python probe/bootstrap_regression.py
+./probe/release_regression.sh
 ```
 
 几条必守（都是实测过的教训，动手前先读对应源码顶部注释）：
@@ -64,7 +68,7 @@ uv run --locked --with diff-cover diff-cover coverage.xml --compare-branch origi
 - 判断层 prompt **别顺手优化措辞**：压缩/改写实测掉点，语义等价的瘦身也不行（`judge.py` INTENTS 上的注释有记录）；改了 prompt 必须重跑上面那张表里的回归。
 - 生成层不能用 thinking 模型：思考吃光 `max_tokens`，候选 0 条，面板只报「生成失败」。
 - 轮询与线程结构别「顺手优化」：停稳窗口与最小分析间隔是防刷屏上限、不能删，分析跑在独立线程（`hud.py` 内注释有原因），塞回轮询线程会让分析期间读屏停摆。
-- 改了用户可见行为 → 同步 `README.md`；改动不能破坏纯只读原则。「填入」AX 优先，视觉路径只做显式点击触发的后备（别改回剪贴板 + Cmd+V，原因见 `src/fill.py` 顶部注释；路径边界见 README「输入区检测框与填入」）。
+- 改了用户可见行为 → 同步 `README.md`；改动不能破坏纯只读原则。「填入」AX 优先，截图路径的后备由用户手动粘贴，见 `src/fill.py` 与 README「输入区检测框与填入」。
 - PR 描述里标注改动类型：【新增】/【修改】/【删除】各点了哪些类、方法、配置，方便 review。
 
 ## Issue 标签约定

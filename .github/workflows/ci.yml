@@ -24,7 +24,7 @@ jobs:
   tests:
     name: 离线回归 (unittest)
     runs-on: macos-latest
-    # 本地实测全套 <2s，超时给的是冷缓存装依赖（torch 较大）的余量
+    # 超时包含冷缓存安装、原生窗口回归和离线构建。
     timeout-minutes: 15
     steps:
       # 完整历史：PR 上的增量覆盖率门禁需要 origin/master 做对比基线（浅克隆没有它）
@@ -70,10 +70,18 @@ jobs:
         run: |
           set -o pipefail
           uv run --locked --with coverage coverage run --source=src -m unittest discover -s tests
+          uv run --locked --with coverage coverage run --append --source=src probe/settings_smoke.py
+          uv run --locked --with coverage coverage run --append --source=src probe/calibration_smoke.py
           uv run --locked --with coverage coverage report \
             --omit=src/judge_zh_test.py \
             --fail-under="$(cat ci/coverage-min.txt)"
           uv run --locked --with coverage coverage xml --omit=src/judge_zh_test.py -o coverage.xml
+
+      - name: 启动器与离线发版回归
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          uv run --locked python probe/bootstrap_regression.py
+          ./probe/release_regression.sh
 
       # 基线棘轮的机械保证（仅 PR）：基线相对 origin/master 只许持平或上调，下调即红
       # ——「只升不降」不靠 review 自觉。确需下调（如移除大模块）在 PR 里说明理由，

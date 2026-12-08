@@ -7,6 +7,7 @@ import unicodedata
 from functools import lru_cache
 
 CONTEXT_CHARS = 8192
+HISTORY_LIMIT = 200
 
 # Two frames of the same chat are never byte-identical: Vision reads one glyph
 # differently, a context menu occludes a bubble, a caret blinks. Exact tuple equality
@@ -36,10 +37,15 @@ def similar(a: str, b: str, threshold: float = 0.82) -> bool:
     return difflib.SequenceMatcher(None, na, nb).ratio() >= threshold
 
 
+def _compatible_authors(a, b):
+    return not a or not b or a.strip() == b.strip()
+
+
 def same_sequence(left, right) -> bool:
     """Same speakers, same lines, tolerating the OCR drift between two frames."""
     return (len(left) == len(right)
-            and all(l[1] == r[1] and similar(l[0], r[0]) for l, r in zip(left, right)))
+            and all(l[1] == r[1] and _compatible_authors(l[2], r[2]) and similar(l[0], r[0])
+                    for l, r in zip(left, right)))
 
 
 def _speaker(m) -> str:
@@ -77,6 +83,8 @@ def recognition_revision(previous, current):
     if len(previous) != len(current):
         return None
     for old, new in zip(previous, current):
+        if not _compatible_authors(old.sender, new.sender):
+            return None
         if (old.x, old.y, old.w, old.h, old.side) != (new.x, new.y, new.w, new.h, new.side):
             return None
         if old.text == new.text:
@@ -132,13 +140,14 @@ def context_text(messages, target: int, limit: int = 20, background: str = "",
     # Body gets its existing reservation before an attached quote can use space.
     if not mixed:
         header += quote_context(current)[:max(0, budget-len(header))]
-    dropped = 0
-    while lines and len(header) + 1 + sum(len(line) + 1 for line in lines) > budget:
-        lines.pop(0)
-        dropped += 1
-    if dropped and lines:
-        lines.insert(0, f"…（此前的 {dropped} 条因长度限制被省略）")
-    return header + ("\n" + "\n".join(lines) if lines else "")
+    remaining = sum(len(line) + 1 for line in lines)
+    marker = ""
+    for i, line in enumerate(lines):
+        if len(header) + len(marker) + remaining <= budget:
+            return header + marker + "\n" + "\n".join(lines[i:])
+        remaining -= len(line) + 1
+        marker = f"\n…（此前的 {i+1} 条因长度限制被省略）"
+    return header
 
 
 class Conversations:
@@ -147,6 +156,7 @@ class Conversations:
     def __init__(self, path=None):
         from pathlib import Path
         self._anchors = {}
+        self._title_match = None
         self.data = {}
         self.error = ""
         self.revision = 0
@@ -178,6 +188,8 @@ class Conversations:
             if not isinstance(data, dict) or any(
                 not isinstance(title, str) or not title.strip() or not isinstance(chat, dict)
                 or not isinstance(chat.get('background', ''), str)
+                or ('tones' in chat and (not isinstance(chat['tones'], list)
+                    or not all(isinstance(t, str) for t in chat['tones'])))
                 or not isinstance(chat.get('messages', []), list)
                 or not isinstance(chat.get('breaks', []), list)
                 or any(type(i) is not int or not 0 < i < len(chat.get('messages', []))
@@ -195,12 +207,14 @@ class Conversations:
         changed = stamp != self._stamp or error != self.error
         if changed:
             self.data = data
+            self._title_match = None
             self._anchors.clear()
             self.revision += 1
         self._stamp, self.error = stamp, error
         return changed
 
     def _save(self, data):
+        import fcntl
         import json
         import os
         import tempfile
@@ -213,51 +227,63 @@ class Conversations:
                 json.dump(data, out, ensure_ascii=False)
                 out.flush()
                 os.fsync(out.fileno())
-                # An external edit during preparation must not be overwritten by this snapshot.
-                if self._file_stamp() != self._stamp:
-                    self.reload()
-                    raise OSError('会话文件已在外部修改，请重试')
-                os.replace(name, self.path)
-                self._stamp = self._file_stamp(out.fileno())
+                # Lock the directory: replacing the JSON changes its inode.
+                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_EX)
+                    if self._file_stamp() != self._stamp:
+                        self.reload()
+                        raise OSError('会话文件已在外部修改，请重试')
+                    os.replace(name, self.path)
+                    self._stamp = self._file_stamp(out.fileno())
+                finally:
+                    os.close(directory)
         finally:
             if os.path.exists(name):
                 os.unlink(name)
         self.data = data
+        self._title_match = None
 
     def resolve_title(self, title):
         """Return the stored key this OCR reading belongs to, tolerating drift."""
+        self.reload()
         if not title or not title.strip():
             return title
-        self.reload()
-        if title in self.data:
+        data = self.data
+        if title in data:
             return title
+        cached = self._title_match
+        if cached is not None and cached[0] is data and cached[1] == title:
+            return cached[2]
         probe = normalize(title)
-        if not probe:
-            return title
         best, score = title, 0.0
-        for key in self.data:
-            folded = normalize(key)
-            if not folded:
-                continue
-            if folded == probe:
-                return key
-            ratio = difflib.SequenceMatcher(None, probe, folded).ratio()
-            if ratio > score:
-                best, score = key, ratio
-        return best if score >= 0.80 else title
+        if probe:
+            for key in data:
+                folded = normalize(key)
+                ratio = difflib.SequenceMatcher(None, probe, folded).ratio()
+                if ratio > score:
+                    best, score = key, ratio
+                elif ratio == score:
+                    best = title  # equally plausible contacts must not share history
+        result = best if score >= 0.80 else title
+        self._title_match = (data, title, result)
+        return result
+
+    def _writable_title(self, title):
+        if not title or not title.strip():
+            raise ValueError('尚未确认聊天标题')
+        return self.resolve_title(title)
+
+    def _chat(self, title):
+        key = self.resolve_title(title)
+        return self.data.get(key, {})
 
     def is_muted(self, title):
         """Whether this conversation is excluded from reading and generation."""
-        if not title or not title.strip():
-            return False
-        self.reload()
-        return bool(self.data.get(self.resolve_title(title), {}).get('muted'))
+        return bool(self._chat(title).get('muted'))
 
     def set_muted(self, title, muted=True):
-        if not title or not title.strip():
-            raise ValueError('尚未确认聊天标题')
-        self.reload()
-        key = self.resolve_title(title)
+        key = self._writable_title(title)
         chat = dict(self.data.get(key, {}), muted=bool(muted))
         self._save(dict(self.data, **{key: chat}))
         return bool(muted)
@@ -267,21 +293,34 @@ class Conversations:
         return sorted(name for name, chat in self.data.items() if chat.get('muted'))
 
     def background(self, title):
-        self.reload()
-        return self.data.get(self.resolve_title(title), {}).get('background', '') if title else ''
+        return self._chat(title).get('background', '')
 
     def save_background(self, title, text):
-        if not title or not title.strip():
-            raise ValueError('尚未确认聊天标题')
-        self.reload()
-        title = self.resolve_title(title)
+        title = self._writable_title(title)
         chat = dict(self.data.get(title, {}), background=text)
         self._save(dict(self.data, **{title: chat}))
 
+    def tones(self, title):
+        """Return this chat's remembered candidate tone slots, or None to use global defaults."""
+        saved = self._chat(title).get('tones')
+        return list(saved) if isinstance(saved, list) and saved else None
+
+    def save_tones(self, title, tones):
+        """Remember per-chat candidate tone slots (or pass None to fall back to global defaults)."""
+        key = self._writable_title(title)
+        chat = dict(self.data.get(key, {}))
+        if tones is None:
+            chat.pop('tones', None)
+        else:
+            if not isinstance(tones, (list, tuple)) or not all(isinstance(t, str) for t in tones):
+                raise ValueError('会话话术格式无效')
+            chat['tones'] = [str(t) for t in tones]
+        self._save(dict(self.data, **{key: chat}))
+        return list(chat['tones']) if 'tones' in chat else None
+
     def history(self, title):
-        self.reload()
-        chat = self.data.get(self.resolve_title(title), {}) if title else {}
-        return [tuple(m) for m in chat.get('messages', [])][-200:]
+        chat = self._chat(title)
+        return [tuple(m) for m in chat.get('messages', [])][-HISTORY_LIMIT:]
 
     def observe(self, title, visible, record=True, previous=None):
         """Return a reliable observed sequence and this frame's starting index.
@@ -339,17 +378,18 @@ class Conversations:
         start = len(tail) - overlap
         combined = old[:segment_start] + combined_segment
         if record:
-            removed = max(0, len(combined) - 200)
-            chat = dict(self.data.get(title, {}), messages=combined[-200:],
+            removed = max(0, len(combined) - HISTORY_LIMIT)
+            chat = dict(self.data.get(title, {}), messages=combined[-HISTORY_LIMIT:],
                         breaks=[i - removed for i in breaks if i > removed])
             self._save(dict(self.data, **{title: chat}))
             self._anchors.pop(title, None)
         return combined_segment, start
 
     def clear_history(self, title=None):
-        if title is not None and not title.strip():
-            raise ValueError('尚未确认聊天标题')
-        self.reload()
+        if title is None:
+            self.reload()
+        else:
+            title = self._writable_title(title)
         self._save({name: dict(chat, messages=[], breaks=[]) if title is None or name == title else chat
                     for name, chat in self.data.items()})
         if title is None:

@@ -190,8 +190,7 @@ class CalibrationHudTests(unittest.TestCase):
             'ok': True, 'unchanged': False, 'window': {'wid': 1, 'x': 0, 'y': 0, 'w': 600, 'h': 400},
             'chat_title': '聊天', 'messages': [], 'manual_calibration': True}
 
-        with patch('visual_fill.chat_signature', return_value=b'sig'):
-            self.h._work_inner()
+        self.h._work_inner()
 
         target = self.h._input_target
         self.assertEqual(target['app'], 'wechat')

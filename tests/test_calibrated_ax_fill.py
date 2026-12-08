@@ -8,7 +8,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -23,9 +23,6 @@ def fake_editor(rect=(10.0, 20.0, 300.0, 60.0)):
 
 class CalibratedAXFillTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch('input_region.locate_visual_input', return_value=None))
-        self.enterContext(patch('visual_fill.chat_signature',
-                                return_value=b'sig'))
         self.h = h = Harness()
         HUD['read_conversation'].reset_mock()
         HUD['read_conversation'].side_effect = None

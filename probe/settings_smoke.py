@@ -12,7 +12,6 @@ import time
 from unittest.mock import patch
 
 import AppKit as A
-import Quartz
 from Foundation import NSDate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tests'))
 from test_settings import Server, SettingsNetwork
 import userconfig
+import styles
 from settings import SettingsController
 from test_hud_reply import HudReplyTests, block
 import chat_context
@@ -41,19 +41,11 @@ def request_button(controller, prefix, title):
 
 def render_window(controller, path):
     controller.window.display()
-    image = Quartz.CGWindowListCreateImage(
-        Quartz.CGRectNull, Quartz.kCGWindowListOptionIncludingWindow,
-        controller.window.windowNumber(), Quartz.kCGWindowImageBoundsIgnoreFraming)
-    if not image:
-        view = controller.window.contentView()
-        bitmap = view.bitmapImageRepForCachingDisplayInRect_(view.bounds())
-        view.cacheDisplayInRect_toBitmapImageRep_(view.bounds(), bitmap)
-        bitmap.representationUsingType_properties_(
-            A.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
-    if image:
-        data = A.NSBitmapImageRep.alloc().initWithCGImage_(image)
-        data.representationUsingType_properties_(
-            A.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
+    view = controller.window.contentView()
+    bitmap = view.bitmapImageRepForCachingDisplayInRect_(view.bounds())
+    view.cacheDisplayInRect_toBitmapImageRep_(view.bounds(), bitmap)
+    bitmap.representationUsingType_properties_(
+        A.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
 
 
 app = A.NSApplication.sharedApplication()
@@ -64,6 +56,7 @@ try:
         path = Path(directory) / 'env'
         path.write_text('# keep\nJEV_TONES="名字=说明"\n')
         userconfig.load()
+        styles.reload()
         fixture = HudReplyTests()
         fixture.setUp()
         h = fixture.h
@@ -94,9 +87,14 @@ try:
         assert fields['MODEL'].objectValues() == ['served-model']
         assert fields['MODEL'].stringValue() == 'typed-model', 'must not silently switch model'
         Server.response = {'choices': [{'message': {'content': '连接成功'}}]}
+        c.openai_thinking_preset.selectItemWithTitle_('DeepSeek 关思考')
+        app.sendAction_to_from_(c.openai_thinking_preset.action(), c, c.openai_thinking_preset)
+        assert c.openai_extra_body.stringValue() == '{"thinking": {"type": "disabled"}}'
         request_button(c, 'OPENAI', '测试连接').performClick_(None)
         wait_for_request(c)
         assert '连接成功' in c.status.stringValue(), c.status.stringValue()
+        assert Server.requests[-1][2].get('thinking') == {'type': 'disabled'}
+        assert 'enable_thinking' not in Server.requests[-1][2]
         Server.code = 401
         request_button(c, 'OPENAI', '获取模型列表').performClick_(None)
         wait_for_request(c)
@@ -105,10 +103,21 @@ try:
         c.save_button.performClick_(None)
         assert '已保存' in c.status.stringValue(), c.status.stringValue()
         assert userconfig.parse_env_file(path)['OPENAI_MODEL'] == 'typed-model'
+        assert userconfig.parse_env_file(path)['OPENAI_EXTRA_BODY'] == '{"thinking": {"type": "disabled"}}'
         assert '# keep\nJEV_TONES="名字=说明"\n' in path.read_text()
         assert path.stat().st_mode & 0o777 == 0o600
         assert not userconfig.get('OPENAI_API_KEY'), 'must not hot reload'
         assert not c.changed()
+        # Editing or resetting any built-in tone only affects the unsaved draft.
+        for tone in styles.BUILTIN:
+            c.tone_prompt_picker.selectItemWithTitle_(tone)
+            app.sendAction_to_from_(c.tone_prompt_picker.action(), c, c.tone_prompt_picker)
+            c.tone_prompt_editor.setString_('用一句完整的话礼貌回复对方。')
+            c.tonePromptEdited_(None)
+            assert c.changed_tone_prompts() and c.tone_reset_btn.isEnabled()
+            c.tone_reset_btn.performClick_(None)
+            assert c.tone_prompt_editor.string() == styles.BUILTIN[tone]
+            assert not c.changed_tone_prompts()
         for index, name in enumerate(('jev', 'openai', 'anthropic')):
             c.tabs.selectTabViewItemAtIndex_(index)
             A.NSRunLoop.currentRunLoop().runUntilDate_(
@@ -251,6 +260,8 @@ try:
             restart_context.window.close()
         reopened = SettingsController.alloc().init().build()
         assert reopened.fields['OPENAI']['MODEL'].stringValue() == 'typed-model'
+        assert reopened.openai_extra_body.stringValue() == '{"thinking": {"type": "disabled"}}'
+        assert reopened.openai_thinking_preset.titleOfSelectedItem() == 'DeepSeek 关思考'
         # Existing keychain expression remains byte-for-byte when editing only the model.
         path.write_text('export OPENAI_API_KEY="$(security find-generic-password -w)" # keep expression\nOPENAI_MODEL=old\n')
         shell = SettingsController.alloc().init().build()
