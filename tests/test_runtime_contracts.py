@@ -185,7 +185,11 @@ class HistoricalRuntimeTests(unittest.TestCase):
         runner = next(s for s in review['jobs']['agent']['steps'] if s.get('uses', '').startswith('pullfrog/'))
         self.assertEqual(runner['with']['prompt'], '${{ inputs.prompt }}')
         self.assertNotIn('GH_TOKEN', runner.get('env', {}))
-        release = docs['release.yml']['jobs']['release']['steps']
+        workflow = docs['release.yml']
+        self.assertEqual(workflow['on']['push']['tags'], ['v*'])
+        self.assertEqual(workflow['on']['release']['types'], ['published'])
+        self.assertEqual(workflow['permissions']['contents'], 'write')
+        release = workflow['jobs']['release']['steps']
         install = next(i for i, s in enumerate(release) if s.get('uses', '').startswith('astral-sh/setup-uv@'))
         build = next(i for i, s in enumerate(release) if 'packaging/release.sh' in s.get('run', ''))
         self.assertLess(install, build)

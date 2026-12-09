@@ -79,16 +79,7 @@
 
 **仅支持 Apple Silicon（M 系列）Mac**，macOS 13+。不支持 Intel Mac，也不要通过 Rosetta 运行（本地判断模型依赖的 torch 没有 Intel 版本，#19）；启动时会检测并以中文提示原因。
 
-**用 Homebrew 装（推荐，免"右键打开"）**：
-
-```bash
-brew tap jev-chat/tap
-brew install --cask jev-chat/tap/jev-jarvis
-```
-
-Homebrew 下载的文件不带 quarantine 属性，装完直接打开；卸载用 `brew uninstall --cask jev-jarvis`。
-
-**只想用**：[Releases](https://github.com/jev-chat/jev-chat-jarvis-mac/releases/latest/download/jev-jarvis-macos-latest.zip) 下载 `.app`，解压拖进「应用程序」，**第一次右键 → 打开**（没做公证，双击会被 Gatekeeper 拦）。
+**安装本项目**：下载[本仓库最新发布的安装包](https://github.com/arukas/jev-reply-assist-mac/releases/latest/download/jev-jarvis-macos-latest.zip)，解压后把 `.app` 拖进「应用程序」，**第一次右键 → 打开**（没做公证，双击会被 Gatekeeper 拦）。
 
 ![「已损坏，无法打开」的报错弹窗](docs/troubleshoot-damaged.png)
 
@@ -101,6 +92,15 @@ sudo xattr -r -d com.apple.quarantine /Applications/jev-jarvis.app
 `.app` 若改过名（如「jev-jarvis 2.app」），把命令里的目录名换成实际路径。
 
 首次启动按提示授予「屏幕录制」权限（系统设置 › 隐私与安全性 › 录屏与系统录音，给 **jev-jarvis** 打开），**退出重开**生效；「填入」另需「辅助功能」权限，第一次点会弹系统授权框。v0.3.1 及更早的旧版本还需把 **python3.12** 那条一并打开。只用文本接口路径的应用不需要屏幕录制权限，辅助功能一项即可。
+
+**安装上游 Jev 聊天助手**可使用 Homebrew：
+
+```bash
+brew tap jev-chat/tap
+brew install --cask jev-chat/tap/jev-jarvis
+```
+
+Homebrew 下载的文件不带 quarantine 属性，装完直接打开；卸载用 `brew uninstall --cask jev-jarvis`。
 
 缺少可用的 uv 时，两种启动入口都先完整下载并执行官方安装脚本（下载含超时和重试），失败后尝试已有的 Homebrew。失败提示区分网络、证书、磁盘和安装器错误，详细输出见 `~/Library/Logs/jev-jarvis.log`。官方脚本安装到 `~/.local/bin`，不修改 shell 配置。
 
@@ -237,7 +237,8 @@ chmod 600 ~/.config/jev-jarvis/env
 
 - **贡献前必读**：[CONTRIBUTING.md](CONTRIBUTING.md)——动代码前先在 issue 认领（评论 + assignee），分层自测改哪层跑哪层
 - 配置界面自测：`uv run python -B -m unittest discover -s tests`；macOS 原生窗口与按钮流程：`uv run python -B probe/settings_smoke.py`（临时配置 + 本地测试服务，不使用个人密钥）。
-- 打包 `./packaging/build_app.sh`；发版 `./packaging/release.sh --publish`（干净 worktree 构建 + 解压回验 + gh release）。版本号只有 `pyproject.toml` 一处；有开发者证书可加 `--sign "Developer ID Application: ..."`
+- 发版时，先确认目标提交的 `pyproject.toml` 版本；升版后运行 `uv lock` 并提交两个文件。推送同版本标签（例如版本 `0.6.2` 对应 `v0.6.2`），GitHub Actions 会构建、解压回验并创建带安装包和 `SHA256SUMS` 的 Release。也可在 Releases 页面选择同版本标签，点击 **Publish release**，等待 **Actions → Release** 上传附件。仓库启用不可变发布时，请走推标签入口，让安装包在发布前上传。
+- 本地打包用 `./packaging/build_app.sh`。本地发布用 `./packaging/release.sh --publish`（干净 worktree）；有开发者证书可加 `--sign "Developer ID Application: ..."`。
 - 架构一句话：截图型聊天应用在前台时，通过带超时的 `screencapture` 子进程抓其窗口 → Vision OCR（只扫聊天区）；文本接口型聊天应用在前台时，直读其界面文本 → 同一条管线：本地 decider-2b 出意图/风险 → LLM 并发出候选 → 本地排序 → 悬浮窗 NSPanel。底层仍按窗口 ID 抓取而不是全屏截图，悬浮窗不污染 OCR
 
 ## 版权与许可

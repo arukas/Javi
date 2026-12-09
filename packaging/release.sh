@@ -13,7 +13,7 @@
 #   ./packaging/release.sh --sign "Developer ID Application: X (TEAM)"
 #                                              # 有开发者证书才用；--sign - 是 ad-hoc（不解决 Gatekeeper）
 #   ./packaging/release.sh --publish           # 建 GitHub Release 并上传（需要 gh 已登录）
-#                                              # 发布自检通过后自动同步 Homebrew tap（Casks/jev-jarvis.rb）
+#                                              # 仅上游仓库的本地发布会同步其 Homebrew tap
 #   ./packaging/release.sh --publish --target <commit>
 #                                              # 把 release 钉在某个提交上（默认是默认分支最新提交）
 #
@@ -104,10 +104,41 @@ if [ "$PUBLISH" = 1 ]; then
     if git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
         # tag 触发的 Release workflow 里 HEAD 就是刚推的 tag——这是正常发布场景，放行；
         # 其余情况（本地误发旧版）维持防呆报错
-        if [ "$(git -C "$ROOT" rev-parse "$TAG")" = "$(git -C "$ROOT" rev-parse HEAD)" ]; then
+        if [ "$(git -C "$ROOT" rev-parse "refs/tags/$TAG^{commit}")" = "$(git -C "$ROOT" rev-parse HEAD)" ]; then
             echo "    标签 $TAG 已存在且指向当前提交（tag 触发场景），继续发布"
         else
             echo "    标签 $TAG 已存在但不指向当前提交，先在 pyproject.toml 里升版本" >&2
+            exit 1
+        fi
+    fi
+    if [[ ${GITHUB_ACTIONS:-} = true ]]; then
+        if release="$(gh release view "$TAG" --json isDraft,assets)"; then
+            # 重跑或补传时沿用已发出的 zip，确保两个下载名和校验和对应同一份字节。
+            names="$(jq -r '.assets[] | select(.state == "uploaded") | .name' <<< "$release")"
+            missing=()
+            published_zip=""
+            for zip in "$ZIP" "$STABLE"; do
+                if grep -Fxq "${zip:t}" <<< "$names"; then
+                    published_zip="${published_zip:-${zip:t}}"
+                else
+                    missing+=("$zip")
+                fi
+            done
+            if (( ${#missing[@]} )) || ! grep -Fxq SHA256SUMS <<< "$names"; then
+                if [[ -n "$published_zip" ]]; then
+                    gh release download "$TAG" --pattern "$published_zip" --output "$TMP/published.zip"
+                    cp "$TMP/published.zip" "$ZIP"
+                    cp "$ZIP" "$STABLE"
+                    (cd "$OUT" && shasum -a 256 "${ZIP:t}" > SHA256SUMS)
+                fi
+                gh release upload "$TAG" "${missing[@]}" "$OUT/SHA256SUMS" --clobber
+            fi
+            if [[ "$(jq -r '.isDraft' <<< "$release")" = true ]]; then
+                gh release edit "$TAG" --draft=false
+            fi
+            exit 0
+        elif [[ ${GITHUB_EVENT_NAME:-} = release ]]; then
+            echo "读取已发布的 Release $TAG 失败" >&2
             exit 1
         fi
     fi
@@ -137,6 +168,7 @@ if [ "$PUBLISH" = 1 ]; then
     # pin the tag: without --target gh tags the default branch tip, which may have moved
     # since the zip was built
     [ -n "$TARGET" ] && RELEASE_ARGS+=(--target "$TARGET")
+    [[ ${GITHUB_ACTIONS:-} != true ]] || RELEASE_ARGS+=(--verify-tag)
     gh release create "${RELEASE_ARGS[@]}"
     echo "    已发布 $TAG（含稳定名资产 jev-jarvis-macos-latest.zip）"
 
@@ -162,6 +194,7 @@ if [ "$PUBLISH" = 1 ]; then
     fi
     echo "    ✓ 稳定链接可下载（releases/latest/download/jev-jarvis-macos-latest.zip）"
 
+    [[ "$slug" = jev-chat/jev-chat-jarvis-mac && ${GITHUB_ACTIONS:-} != true ]] || exit 0
     # Homebrew tap 同步：漏了这步 brew 用户就永远拿不到新版，且没人记得 sha256 在哪——
     # 所以发布脚本自己做。sha 直接取上面 shasum 生成的 SHA256SUMS，不手算。
     echo "==> 同步 Homebrew tap"
