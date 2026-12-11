@@ -4,7 +4,7 @@ set -euo pipefail
 contents="$1/Contents"
 pin="$2"
 app="$contents/Resources/app"
-launcher="$contents/MacOS/jev-jarvis"
+launcher="$contents/MacOS/javi"
 bootstrap="$contents/Resources/launcher.zsh"
 plist="$contents/Info.plist"
 

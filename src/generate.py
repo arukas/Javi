@@ -86,6 +86,17 @@ class _KeepAlivePool:
                 return
         conn.close()
 
+    def clear(self) -> None:
+        """Close and discard all idle connections (e.g. after runtime config reload)."""
+        with self._lock:
+            conns = [c for idle in self._idle.values() for c in idle]
+            self._idle.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def post_json(self, url: str, headers: dict, body: dict, timeout: float) -> dict:
         p = urllib.parse.urlparse(url)
         scheme = p.scheme or "https"
@@ -344,13 +355,153 @@ def load_credentials() -> tuple[str, str, str, str, str]:
     return base, "", model, "none", pick_api_format(base, None)
 
 
+def reset_runtime_caches() -> None:
+    """Clear process-level generation caches when configuration is reloaded at runtime."""
+    global _BUILTIN_MODEL
+    _BUILTIN_MODEL = None
+    _POOL.clear()
+
+
+DEFAULT_MAX_TOKENS = 300
+THINKING_LOW_MAX_TOKENS = 4096
+THINKING_MAX_TOKENS = 8192
+
 EXTRA_BODY_PRESETS: tuple[tuple[str, str], ...] = (
     ("自动适配（推荐）", ""),
     ("DeepSeek 关思考", '{"thinking": {"type": "disabled"}}'),
+    ("DeepSeek Flash 低思考", '{"thinking": {"type": "enabled"}, "reasoning_effort": "low"}'),
     ("Qwen / 兼容关思考", '{"enable_thinking": false}'),
     ("OpenAI 关思考", '{"reasoning_effort": "none"}'),
     ("不发送额外参数", "{}"),
 )
+
+_DISABLED_EFFORTS = {"", "none", "off", "false", "disabled"}
+_LOW_EFFORTS = {"low", "minimal"}
+
+
+def is_thinking_disabled(extra: dict | None) -> bool:
+    """True when extra request params explicitly switch thinking/reasoning off."""
+    if not isinstance(extra, dict):
+        return False
+    thinking = extra.get("thinking")
+    if isinstance(thinking, dict):
+        if str(thinking.get("type", "")).strip().lower() in ("disabled", "none", "off"):
+            return True
+    elif thinking is False:
+        return True
+    if extra.get("enable_thinking") is False:
+        return True
+    effort = extra.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip().lower() in ("none", "off", "false", "disabled"):
+        return True
+    reasoning = extra.get("reasoning")
+    if isinstance(reasoning, dict):
+        if reasoning.get("enabled") is False:
+            return True
+        r_effort = reasoning.get("effort")
+        if isinstance(r_effort, str) and r_effort.strip().lower() in ("none", "off", "false", "disabled"):
+            return True
+    return False
+
+
+def is_thinking_enabled(extra: dict | None) -> bool:
+    """True when extra request params explicitly turn thinking/reasoning on."""
+    if not isinstance(extra, dict) or is_thinking_disabled(extra):
+        return False
+    thinking = extra.get("thinking")
+    if isinstance(thinking, dict):
+        if str(thinking.get("type", "")).strip().lower() in ("enabled", "adaptive", "auto"):
+            return True
+    elif thinking is True:
+        return True
+    if extra.get("enable_thinking") is True:
+        return True
+    effort = extra.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip().lower() not in _DISABLED_EFFORTS:
+        return True
+    reasoning = extra.get("reasoning")
+    if isinstance(reasoning, dict):
+        if reasoning.get("enabled") is True:
+            return True
+        r_effort = reasoning.get("effort")
+        if isinstance(r_effort, str) and r_effort.strip().lower() not in _DISABLED_EFFORTS:
+            return True
+        r_max = reasoning.get("max_tokens")
+        if isinstance(r_max, int) and not isinstance(r_max, bool) and r_max > 0:
+            return True
+    return False
+
+
+def _is_low_thinking_effort(extra: dict | None) -> bool:
+    if not isinstance(extra, dict):
+        return False
+    effort = extra.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip().lower() in _LOW_EFFORTS:
+        return True
+    reasoning = extra.get("reasoning")
+    if isinstance(reasoning, dict):
+        r_effort = reasoning.get("effort")
+        if isinstance(r_effort, str) and r_effort.strip().lower() in _LOW_EFFORTS:
+            return True
+    return False
+
+
+def model_defaults_to_thinking(model: str = "") -> bool:
+    """Models that run thinking by default when no disable knob is sent."""
+    name = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if not name:
+        return False
+    if name.startswith(("deepseek-flash", "deepseek-v4", "deepseek-reasoner",
+                        "deepseek-r1", "qwen3", "qwq", "glm-z1")):
+        return True
+    return "reasoner" in name or name.endswith("-thinking")
+
+
+def request_max_tokens(extra: dict | None, model: str = "",
+                       base_tokens: int = DEFAULT_MAX_TOKENS) -> int:
+    """Choose max_tokens for a generation request, expanding budget when thinking is active.
+
+    Reasoning models share max_tokens between chain-of-thought and final content; the
+    non-thinking 300-token cap starves even low-effort reasoning (`ThinkingOnlyError`).
+    An explicit positive `max_tokens` inside `extra` always wins.
+    """
+    if isinstance(extra, dict):
+        explicit = extra.get("max_tokens")
+        if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
+            return explicit
+    thinking_active = is_thinking_enabled(extra) or (
+        not is_thinking_disabled(extra) and model_defaults_to_thinking(model)
+    )
+    if not thinking_active:
+        return base_tokens
+    tier = THINKING_LOW_MAX_TOKENS if _is_low_thinking_effort(extra) else THINKING_MAX_TOKENS
+    budget = 0
+    if isinstance(extra, dict):
+        thinking = extra.get("thinking")
+        if isinstance(thinking, dict):
+            bt = thinking.get("budget_tokens")
+            if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0:
+                budget = bt
+        reasoning = extra.get("reasoning")
+        if isinstance(reasoning, dict):
+            rt = reasoning.get("max_tokens")
+            if isinstance(rt, int) and not isinstance(rt, bool) and rt > 0:
+                budget = max(budget, rt)
+    return max(tier, budget + base_tokens)
+
+
+def build_request_body(model: str, messages: list[dict], extra: dict | None = None,
+                       *, api: str = "openai", base_tokens: int = DEFAULT_MAX_TOKENS,
+                       temperature: float = 0.9) -> dict:
+    """Assemble the completion payload with thinking-aware token budget."""
+    extra_dict = dict(extra) if isinstance(extra, dict) else {}
+    body: dict = {"model": model, "temperature": temperature, "messages": messages}
+    if "max_completion_tokens" not in extra_dict:
+        body["max_tokens"] = request_max_tokens(extra_dict, model=model, base_tokens=base_tokens)
+    if api == "anthropic" and is_thinking_enabled(extra_dict) and "temperature" not in extra_dict:
+        body.pop("temperature", None)
+    body.update(extra_dict)
+    return body
 
 
 def default_extra_params(base_url: str = "", model: str = "",
@@ -466,6 +617,10 @@ class Generator:
             self._creds = (base, key, self.model_override or model)
         return self._creds
 
+    def reload(self) -> None:
+        """Drop cached credentials so the next request picks up reloaded config."""
+        self._creds = None
+
     def _call(self, prompt: str, on_delta=None) -> str:
         """One completion. With `on_delta`, streams: each content fragment is passed to it
         as it arrives, and the full text is still returned at the end (so the caller can
@@ -490,9 +645,9 @@ class Generator:
         alt = "glm-4-flash" if api == "anthropic" else "deepseek-chat"
         if api == "anthropic":
             url = _endpoint(base, "anthropic")
-            body = {"model": model, "max_tokens": 300, "temperature": 0.9,
-                    "messages": [{"role": "user", "content": prompt}]}
-            body.update(_extra_params(base, model, _src, "anthropic"))
+            extra = _extra_params(base, model, _src, "anthropic")
+            body = build_request_body(
+                model, [{"role": "user", "content": prompt}], extra, api="anthropic")
             headers = {"content-type": "application/json", "x-api-key": key,
                        "anthropic-version": "2023-06-01"}
             data = self._post(url, headers, body)
@@ -508,9 +663,9 @@ class Generator:
             return raw
 
         url = _endpoint(base, "openai")
-        body = {"model": model, "max_tokens": 300, "temperature": 0.9,
-                "messages": [{"role": "user", "content": prompt}]}
-        body.update(_extra_params(base, model, _src, "openai"))
+        extra = _extra_params(base, model, _src, "openai")
+        body = build_request_body(
+            model, [{"role": "user", "content": prompt}], extra, api="openai")
         headers = {"content-type": "application/json", "authorization": f"Bearer {key}"}
         if on_delta is not None:
             return self._stream_openai(url, headers, body, model, alt, on_delta)

@@ -1,6 +1,6 @@
-# Jev 回复助手（macOS）
+# Javi（macOS 聊天回复助手）
 
-收到一句「你看着办」，到底是真让你拿主意，还是在催进度？Jev 可以帮你分析消息的意图和风险，生成模型再拟几种回法，放进 Mac 上的悬浮窗供你选。判断也可以交给本地模型。
+收到一句「你看着办」，到底是真让你拿主意，还是在催进度？Javi 可以帮你分析消息的意图和风险，生成模型再拟几种回法，放进 Mac 上的悬浮窗供你选。判断也可以交给本地模型。
 
 助手只读取聊天窗口里可见的消息，不注入、不 hook、不解密数据库。你可以点「填入」再改两句，最后自己按发送。
 
@@ -79,19 +79,19 @@
 
 **仅支持 Apple Silicon（M 系列）Mac**，macOS 13+。不支持 Intel Mac，也不要通过 Rosetta 运行（本地判断模型依赖的 torch 没有 Intel 版本，#19）；启动时会检测并以中文提示原因。
 
-**安装本项目**：下载[本仓库最新发布的安装包](https://github.com/arukas/jev-reply-assist-mac/releases/latest/download/jev-jarvis-macos-latest.zip)，解压后把 `.app` 拖进「应用程序」，**第一次右键 → 打开**（没做公证，双击会被 Gatekeeper 拦）。
+**安装本项目**：下载[本仓库最新发布的安装包](https://github.com/arukas/jev-reply-assist-mac/releases/latest/download/javi-macos-latest.zip)，解压后把 `Javi.app` 拖进「应用程序」，**第一次右键 → 打开**（没做公证，双击会被 Gatekeeper 拦）。
 
 ![「已损坏，无法打开」的报错弹窗](docs/troubleshoot-damaged.png)
 
 弹窗若显示「**已损坏，无法打开，你应该将它移到废纸篓**」（浏览器下载的 zip 常见，右键打开也绕不过），别删——在终端清掉隔离属性即可：
 
 ```bash
-sudo xattr -r -d com.apple.quarantine /Applications/jev-jarvis.app
+sudo xattr -r -d com.apple.quarantine /Applications/Javi.app
 ```
 
-`.app` 若改过名（如「jev-jarvis 2.app」），把命令里的目录名换成实际路径。
+`.app` 若改过名（如「Javi 2.app」），把命令里的目录名换成实际路径。
 
-首次启动按提示授予「屏幕录制」权限（系统设置 › 隐私与安全性 › 录屏与系统录音，给 **jev-jarvis** 打开），**退出重开**生效；「填入」另需「辅助功能」权限，第一次点会弹系统授权框。v0.3.1 及更早的旧版本还需把 **python3.12** 那条一并打开。只用文本接口路径的应用不需要屏幕录制权限，辅助功能一项即可。
+首次启动按提示授予「屏幕录制」权限（系统设置 › 隐私与安全性 › 录屏与系统录音，给 **Javi** 打开），**退出重开**生效；「填入」另需「辅助功能」权限，第一次点会弹系统授权框。v0.3.1 及更早的旧版本还需把 **python3.12** 那条一并打开。只用文本接口路径的应用不需要屏幕录制权限，辅助功能一项即可。
 
 **安装上游 Jev 聊天助手**可使用 Homebrew：
 
@@ -102,7 +102,7 @@ brew install --cask jev-chat/tap/jev-jarvis
 
 Homebrew 下载的文件不带 quarantine 属性，装完直接打开；卸载用 `brew uninstall --cask jev-jarvis`。
 
-缺少可用的 uv 时，两种启动入口都先完整下载并执行官方安装脚本（下载含超时和重试），失败后尝试已有的 Homebrew。失败提示区分网络、证书、磁盘和安装器错误，详细输出见 `~/Library/Logs/jev-jarvis.log`。官方脚本安装到 `~/.local/bin`，不修改 shell 配置。
+缺少可用的 uv 时，两种启动入口都先完整下载并执行官方安装脚本（下载含超时和重试），失败后尝试已有的 Homebrew。失败提示区分网络、证书、磁盘和安装器错误，详细输出见 `~/Library/Logs/javi.log`。官方脚本安装到 `~/.local/bin`，不修改 shell 配置。
 
 `.app` 每次启动按包内锁文件核对依赖。上次安装中断或升级后缺包，会先补齐再打开悬浮窗。
 
@@ -124,24 +124,24 @@ uv run python probe/bootstrap_regression.py      # 两种启动入口的离线�
 ### 可视化配置（#18）
 
 点击悬浮窗右上角 **齿轮图标（模型设置）**，或菜单栏 **J → 模型设置…**，可编辑 Jev、OpenAI 兼容、Anthropic 兼容三组密钥、服务地址与模型。设置窗口支持 ⌘C/⌘V/⌘X/⌘A（剪切、复制、粘贴、全选）。
-设置窗口显示在悬浮窗上方，不会被面板遮挡。各页统一使用底部「保存配置」：**模型配置保存后必须退出并重新打开应用**；「候选话术」「会话记录与背景」「启用软件」页的修改保存后立即生效。
+设置窗口显示在悬浮窗上方，不会被面板遮挡。各页统一使用底部「保存配置」：**模型配置、思考参数、候选数、话术、会话与软件开关保存后均在后台自动热刷新生效，无需重启应用**；如果用外部编辑器修改了 env 文件，后台也会自动检测刷新，或随时点击菜单栏 **J → 刷新配置**（`⌘R`）／设置窗口底部「刷新配置」立即重新加载。
 
-- 窗口编辑 `$XDG_CONFIG_HOME/jev-jarvis/env`（未设置时为 `~/.config/jev-jarvis/env`），显示具体路径。只修改所编辑服务的字段，保留其他配置、注释和未识别行，文件权限设为 `600`。文件被其他程序修改时拒绝覆盖，需重新打开窗口。
+- 窗口编辑 `$XDG_CONFIG_HOME/javi/env`（未设置时为 `~/.config/javi/env`，同时向下兼容读取旧版 `~/.config/jev-jarvis/env`），显示具体路径。只修改所编辑服务的字段，保留其他配置、注释和未识别行，文件权限设为 `600`。文件被其他程序修改时拒绝覆盖，需重新打开窗口。
 - 填好地址与密钥，点击「获取模型列表」从该服务的 `/models` 接口动态获取，再下拉选择；不内置模型清单。Jev 按官方 `models[].name` 读取（当前列表为别名，未列出的版本号仍可手填）；OpenAI/Anthropic 按 `data[].id` 读取。接口不支持、失败或返回空列表时明确提示，仍可手填，不自动换模型或服务。空下拉显示「暂无」（仅作提示，不作为模型保存或调用），仍可手填；底部动态提示以蓝色显示进行状态、绿色显示成功、红色显示错误。列表可见不代表一定有生成权限，选定后再测试。
 - 「测试连接」使用窗口内**尚未保存**的地址、密钥和模型发起实际调用，仅发送固定问候语，不读取聊天内容；可能产生少量服务费用。生成层必须返回非空文字才算成功，不能用 `--check` 的配置解析成功代替连接成功。
 - 密钥掩码显示；窗口仅读取所编辑文件中的值，不把环境变量、项目 `.env` 或内置共享密钥复制进用户文件。各配置页顶部突出显示本次启动正在使用自己的密钥、内置共享密钥或本地判断，以及实际来源；生成页同时标明当前启用的服务，优先级保留在窗口下方。
 - 环境变量优先于用户 env，用户 env 优先于项目 `.env`；生成层 OpenAI 组优先于 Anthropic 组，均未配置才使用内置共享密钥。清空当前文件的密钥不会禁用其他来源中的密钥。由终端或启动器导出的值也显示为「环境变量」。
 - API 格式由密钥组决定：`OPENAI_*` 使用 OpenAI 格式，`ANTHROPIC_*` 使用 Anthropic 格式；自定义地址不需要包含服务名称。Ollama 可填 `http://localhost:11434/v1`、密钥 `ollama`，模型从本地服务获取或手填。Jev 地址带不带末尾 `/v1` 都行，与手动配置共用同一条拼接规则。
 - 钥匙串：不新增钥匙串读写。如果原 env 用 `$(security find-generic-password …)` 等 shell 表达式提供密钥，窗口不执行表达式、不展示其内容，未输入新密钥时保留原行；仍由已有启动器执行。要在窗口测试该服务，需明确输入密钥；保存将用输入值替换原表达式。外部注入的密钥继续遵循环境变量优先级。
-- `JEV_BOXES` 暂仍通过 env 配置，保存窗口不会改动它。「生成 · OpenAI 兼容」页内置「思考参数」（对应 `OPENAI_EXTRA_BODY`），默认「自动适配」按地址/模型自动选择兼容的关思考参数（如 DeepSeek 自动发 `{"thinking":{"type":"disabled"}}`，Qwen3/内置中转发 `{"enable_thinking":false}`，OpenAI 等不再误发 `enable_thinking`），也可手动选预设或自定义 JSON；「测试连接」会立即使用窗口中尚未保存的思考参数。
+- `JEV_BOXES` 暂仍通过 env 配置，保存窗口不会改动它。「生成 · OpenAI 兼容」页内置「思考参数」（对应 `OPENAI_EXTRA_BODY`），默认「自动适配」按地址/模型自动选择兼容的关思考参数（如 DeepSeek 自动发 `{"thinking":{"type":"disabled"}}`，Qwen3/内置中转发 `{"enable_thinking":false}`，OpenAI 等不再误发 `enable_thinking`），也内置 **「DeepSeek Flash 低思考」**（`{"thinking":{"type":"enabled"},"reasoning_effort":"low"}`）等预设或自定义 JSON；只要开启思考（无论预设还是手写 JSON），请求会自动提高 `max_tokens` 输出额度（低思考 4096、通用/高思考 8192，手写 `max_tokens` 以手写为准），避免思考吃光额度。「测试连接」会立即使用窗口中尚未保存的思考参数。
 - **候选话术与全局提示词**：设置窗口「候选话术」页可配置全局默认 3 个候选槽位（`JEV_DEFAULT_TONES`）、修改内置或新增自定义话术的全局提示词（`JEV_TONES`），支持恢复内置默认提示词与删除自定义话术，保存后立即生效。在悬浮窗切换话术会自动按每个聊天单独记忆（保存在 `conversations.json`），可在「会话记录与背景 → 管理记录 → 恢复所选会话默认话术」清除单聊记忆。
-- 生成设置里的「每种话术候选数」可选 1—5 条，默认 2 条；它作用于 OpenAI/Anthropic 两种生成格式，保存后重启生效，也可用 `JEV_CANDIDATES_PER_TONE` 配置。
+- 生成设置里的「每种话术候选数」可选 1—5 条，默认 2 条；它作用于 OpenAI/Anthropic 两种生成格式，保存后立即热生效，也可用 `JEV_CANDIDATES_PER_TONE` 配置。
 
 也可继续手动编辑：
 
 ```bash
-mkdir -p ~/.config/jev-jarvis
-cat > ~/.config/jev-jarvis/env <<'ENV'
+mkdir -p ~/.config/javi
+cat > ~/.config/javi/env <<'ENV'
 # 判断层（可选）：TypeSafe Jev，不填用本地 decider-2b
 export TYPESAFE_API_KEY=""
 
@@ -149,17 +149,18 @@ export TYPESAFE_API_KEY=""
 export OPENAI_API_KEY="sk-你的key"
 export OPENAI_BASE_URL="https://api.deepseek.com"
 export OPENAI_MODEL="deepseek-flash"
-# 思考参数（留空自动适配：DeepSeek 自动发 {"thinking":{"type":"disabled"}}，Qwen3 自动发 {"enable_thinking":false}）
-# export OPENAI_EXTRA_BODY='{"thinking":{"type":"disabled"}}'
+# 思考参数（留空自动适配：DeepSeek 自动发 {"thinking":{"type":"disabled"}}；开启低思考可配 {"thinking":{"type":"enabled"},"reasoning_effort":"low"}，额度自动提升）
+# export OPENAI_EXTRA_BODY='{"thinking":{"type":"enabled"},"reasoning_effort":"low"}'
 ENV
-chmod 600 ~/.config/jev-jarvis/env
+chmod 600 ~/.config/javi/env
 ```
 
 - **凭据解析以 key 为准**：提供 key 的来源同时决定端点和模型。实测可用：DeepSeek `deepseek-flash`（自动关思考）/ `deepseek-chat`；智谱 `glm-4-flash`（换 `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`，两组都填 OpenAI 组优先）；本地 Ollama `qwen2.5:7b`（完全不出网）
 - **判断层网关**：`TYPESAFE_BASE_URL` 三种填法等价可用——只到主机（`https://api.typesafe.ai`）、带版本段（`…/v1`，自动补动作段，不会出现 `/v1/v1/…`）、或填完整动作路径（填到动作段为止，原样使用、不再拼接）。第三方 TypeSafe 兼容网关填网关地址 + 网关 key，模型名按网关填写（如 Vercel AI Gateway 填 `https://ai-gateway.vercel.sh/v1/evaluate`、模型 `typesafe-ai/jev`；OpenRouter 填 `https://openrouter.ai/api/alpha/decisions`、模型 `typesafe/jev-1.13`，key 用 OpenRouter 的 `sk-or-…`，响应同为 systemone 形状）
 - **判断方式选择（`JUDGE_BACKEND`）**：首次启动（未配判断层 key 且离线模型未下载）会弹一次选择，结果写进 env：`cloud`=在线判断（不下载、不加载本地模型）、`local`=离线判断（预热时下载，选过就不再问）、`skip`=稍后再说（不再弹，消息时面板提示）。不写此键时：模型已在本地就照常使用，未下载则**不会自动下载**，面板提示引导。模型设置的「判断 · Jev」页可删除离线模型（显示实际占用）或启用离线判断
 - **国内网络加速**：模型已缓存后启动**完全不联网**（直接从本地快照加载，不查新版本）；首次下载时若 huggingface.co 不可达（探测 2.5 秒），自动改用镜像 `hf-mirror.com` 下载并在日志注明。也可在 env 里 `export HF_ENDPOINT="https://hf-mirror.com"` 显式指定任意兼容端点——显式配置优先，不再探测
-- **关闭思考模式**：默认开思考的模型（如 DeepSeek `deepseek-flash` / `deepseek-v4-*`、Qwen3）如果不关思考，思考内容会吃光 `max_tokens` 导致候选 0 条；请在「生成 · OpenAI 兼容」页将「思考参数」设为「自动适配（推荐）」或对应预设（DeepSeek 为 `{"thinking":{"type":"disabled"}}`）
+- **思考模式与输出额度**：默认开思考的模型（如 DeepSeek `deepseek-flash` / `deepseek-v4-*`、Qwen3）默认「自动适配」会自动关思考以保证最快响应；如果希望用思考提升回复质量，可在「生成 · OpenAI 兼容」页选择 **「DeepSeek Flash 低思考」** 预设（`{"thinking":{"type":"enabled"},"reasoning_effort":"low"}`）或手写思考 JSON，应用会自动提高 `max_tokens`（低思考 4096 / 默认思考 8192，亦支持在 JSON 中显式指定 `max_tokens`）防止正文被思考耗尽
+- **后台刷新配置**：在设置窗口保存模型/思考参数后会自动在后台热生效；直接编辑 `~/.config/javi/env` 后也会在数秒内自动检测刷新，或点菜单栏 **J → 刷新配置** 立即加载，无需关闭重启应用
 - **自定义话术与全局默认槽位**：可在设置窗口「候选话术」页直接编辑并立即生效，也可在 env 里配置 `JEV_DEFAULT_TONES`（逗号分隔 3 个槽位，停用填 `不用`）与 `JEV_TONES`（`|` 分隔、每条「名字=说明」，同名覆盖内置提示词），如 `摸鱼大师=像资深摸鱼选手，把活推得漂亮又不失礼`。**有质量门槛**：说明至少 10 字，写清「什么语气 + 别变成什么」；太短的（如「夸我」）不会加载，启动日志会写明原因——说明太空模型就没得发挥，候选只会平庸
 - 自查凭据（不打印完整 key）：`uv run python src/generate.py --check`、`uv run python src/judge_jev.py`
 
@@ -175,17 +176,17 @@ chmod 600 ~/.config/jev-jarvis/env
 - **管理记录 → 清空所选会话记录／清空全部记录**：立即删除相应已存消息，保留背景；后续有效读屏仍按开关继续记录。
 - 设置沿用 env：`JEV_HISTORY=0`（关闭）或 `1`（开启），`JEV_CONTEXT_MESSAGES=20`。非法条数不接受；启动时无效值回退为 20。通过本页保存的值重启后仍可编辑；真正由启动环境变量传入的值优先，对应选项不可编辑，需修改环境变量后重启。
 
-历史和背景保存在 `~/Library/Application Support/jev-jarvis/conversations.json`，源码运行与打包 `.app` 使用同一位置，不随启动时的工作目录变化。
+历史和背景保存在 `~/Library/Application Support/javi/conversations.json`（首次升级会自动兼容迁移旧版 `jev-jarvis` 目录数据），源码运行与打包 `.app` 使用同一位置，不随启动时的工作目录变化。
 
-历史和背景仅保存在本机，但推理时会发给当前选择的模型服务及配置的中转；服务地址可在对应模型设置页配置，修改后需重启生效，服务方的留存政策由其决定。应用不增加历史云同步或项目后台存档，详见 [隐私说明](PRIVACY.md)。
+历史和背景仅保存在本机，但推理时会发给当前选择的模型服务及配置的中转；服务地址可在对应模型设置页配置，保存后后台热生效，服务方的留存政策由其决定。应用不增加历史云同步或项目后台存档，详见 [隐私说明](PRIVACY.md)。
 
 ## 磁盘占用与清理
 
 | 内容 | 位置 | 大小 | 清理 |
 |---|---|---|---|
 | 判断层本地模型 `decider-2b`（首次启动引导选择后才下载，判断+排序共用） | `~/.cache/huggingface/hub/models--Mapika--decider-2b` | ~3.8 GB | 模型设置 →「判断 · Jev」页「删除模型…」；或 `rm -rf ~/.cache/huggingface/hub/models--Mapika--decider-2b`；之后走本地判断会重新下载 |
-| 会话历史与背景 | `~/Library/Application Support/jev-jarvis/conversations.json`（权限 `600`） | 每会话最多 200 条，背景独立 | 设置 → 会话记录与背景 → 管理记录；背景清空后保存。删除应用不会自动删除此数据文件 |
-| Python 运行环境（venv） | `~/Library/Application Support/jev-jarvis/venv` | ~0.7 GB | 删除 .app 不会连带删它，需手动删 |
+| 会话历史与背景 | `~/Library/Application Support/javi/conversations.json`（权限 `600`） | 每会话最多 200 条，背景独立 | 设置 → 会话记录与背景 → 管理记录；背景清空后保存。删除应用不会自动删除此数据文件 |
+| Python 运行环境（venv） | `~/Library/Application Support/javi/venv` | ~0.7 GB | 删除 .app 不会连带删它，需手动删 |
 
 生成层配 Ollama 的话模型在 Ollama 自己的目录（`~/.ollama`），非本项目下载。
 
@@ -198,7 +199,7 @@ chmod 600 ~/.config/jev-jarvis/env
 - 图片和表情包读不出内容，应用内卡片可能被当作聊天消息。全屏下仍需可辨认的输入区边界和气泡。引用仅在边界可确认时拆分。
 - 应用改版会让布局常量失效（`src/perception.py` 顶部常量需重新校准）；多窗口优先识别主窗口，且只认配置的应用名列表——名字相近的兄弟应用不参与窗口选择
 - 本地判断模型首次下载时，悬浮窗状态行显示模型权重的大致下载进度和体积（如「下载判断模型 34% · 1.2/3.8 GB」，以实际下载文件为准；进度约每半秒刷新，分块处理时可能跳升）；完成后进入加载/预热，再恢复消息状态。已有缓存时不显示下载进度；Jev 不可用转本地时同样适用。
-- 启动后第一条判断慢是正常现象（本地模型预热）；不对劲先看日志（分阶段耗时、**不含消息正文**，可放心贴 issue）：`tail -40 ~/Library/Logs/jev-jarvis.log`
+- 启动后第一条判断慢是正常现象（本地模型预热）；不对劲先看日志（分阶段耗时、**不含消息正文**，可放心贴 issue）：`tail -40 ~/Library/Logs/javi.log`
 - 本地判断模型首次加载（含下载）期间面板状态行显示「判断模型加载中…」；加载失败会红字提示。离线模型未下载时不会自动下载，面板与预热提示会引导选择（配 key 走云端，或模型设置里启用离线判断）。内存不足（总内存 < 12GB，或系统内存压力已在警告档）时**不加载本地模型**，每条消息的面板提示会引导改配 `TYPESAFE_API_KEY` 走云端判断——这是为了防止 #37 那种加载把系统推入内存高压、进程被系统直接终止的情况
 - 文本接口路径：只支持独立聊天窗口，紧凑模式（效率模式）的迷你聊天窗不支持；同时开多个聊天窗口时只分析有焦点的那个
 - 文本接口路径：图片、表情包、文件等无文字消息读不出内容；引用回复按普通文本处理
@@ -242,6 +243,8 @@ chmod 600 ~/.config/jev-jarvis/env
 - 架构一句话：截图型聊天应用在前台时，通过带超时的 `screencapture` 子进程抓其窗口 → Vision OCR（只扫聊天区）；文本接口型聊天应用在前台时，直读其界面文本 → 同一条管线：本地 decider-2b 出意图/风险 → LLM 并发出候选 → 本地排序 → 悬浮窗 NSPanel。底层仍按窗口 ID 抓取而不是全屏截图，悬浮窗不污染 OCR
 
 ## 版权与许可
+
+本项目 **Javi** 基于 [Jev 聊天助手](https://github.com/jev-chat/jev-chat-jarvis-mac) 二次开发。
 
 Copyright © 2026 eatmoreduck 与 jev-chat 贡献者。代码以 MIT 协议开源，另见 [NOTICE](NOTICE)。
 

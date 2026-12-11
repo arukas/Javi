@@ -125,14 +125,14 @@ def run_launcher(scenario, source=False, context_env=None, installed_version=Non
                          root / "source/packaging/bootstrap_uv.sh"):
                 write(dest, helper.read_text(encoding="utf-8"))
         if context_env is not None:
-            write(root / "home/.config/jev-jarvis/env",
+            write(root / "home/.config/javi/env",
                   'export JEV_HISTORY=1\nexport JEV_CONTEXT_MESSAGES=20\n'
                   'export OPENAI_API_KEY="$(printf fixture-key)"\n')
         write(root / "installer", INSTALLER)
         write(root / "uv", UV)
         write(root / "python", '#!/bin/sh\n' + CONTEXT_PROBE + 'echo app-started >> "$TRACE"\n')
         if installed_version:
-            interpreter = root / "home/Library/Application Support/jev-jarvis/venv/bin/python"
+            interpreter = root / "home/Library/Application Support/javi/venv/bin/python"
             write(interpreter, '#!/bin/sh\nif [ "$1" = -c ]; then echo ' + installed_version
                   + '; else echo partial-env-started >> "$TRACE"; exit 5; fi\n')
             interpreter.chmod(0o755)
@@ -146,7 +146,7 @@ def run_launcher(scenario, source=False, context_env=None, installed_version=Non
         completed = subprocess.run([SHELL, "-c", PRELUDE, target, target], cwd=root, env=env,
                                    capture_output=True, text=True, encoding="utf-8", timeout=15)
         trace = (root / "trace").read_text(encoding="utf-8") if (root / "trace").exists() else ""
-        log = root / "home/Library/Logs/jev-jarvis.log"
+        log = root / "home/Library/Logs/javi.log"
         detail = log.read_text(encoding="utf-8") if log.exists() else ""
         return completed, trace, detail
 

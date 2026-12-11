@@ -1,4 +1,4 @@
-"""Native settings: models require a restart; conversation changes apply on save."""
+"""Native settings: saves and background reload apply live without restarting."""
 from __future__ import annotations
 
 import json
@@ -32,6 +32,7 @@ class SettingsController(NSObject):
         self.file_values = values
         self.initial = {}
         self.fields = {}
+        self.source_badges = {}
         self.controls = []
         self.busy = False
         self.window = A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -64,13 +65,13 @@ class SettingsController(NSObject):
                    24, 622, 710, 20, 11, PALETTE["muted"])
 
         restart_box = ui_style.make_surface(
-            10, PALETTE["amber"].colorWithAlphaComponent_(0.10),
-            PALETTE["amber"].colorWithAlphaComponent_(0.18))
+            10, PALETTE["green"].colorWithAlphaComponent_(0.10),
+            PALETTE["green"].colorWithAlphaComponent_(0.18))
         restart_box.setFrame_(NSMakeRect(24, 582, 710, 34))
         view.addSubview_(restart_box)
-        restart_notice = self.label(view, "模型配置保存后重启 · 话术、会话与软件开关保存后立即生效",
-                                    38, 588, 680, 20, 13, PALETTE["amber"])
-        restart_notice.setFont_(A.NSFont.boldSystemFontOfSize_(13))
+        restart_notice = self.label(view, "模型、思考参数与会话设置保存后后台自动生效，无需重启；也可随时点「刷新配置」加载外部修改",
+                                    38, 588, 680, 20, 12, PALETTE["green"])
+        restart_notice.setFont_(A.NSFont.boldSystemFontOfSize_(12))
 
         tab_surface = ui_style.make_surface(14, PALETTE["surface"], PALETTE["edge"])
         tab_surface.setFrame_(NSMakeRect(16, 176, 728, 394))
@@ -89,7 +90,8 @@ class SettingsController(NSObject):
             panel.addSubview_(source_surface)
             badge = self.label(panel, summary, 26, 306, 638, 20, 14, PALETTE["green"])
             badge.setFont_(A.NSFont.boldSystemFontOfSize_(14))
-            self.label(panel, source, 26, 272, 638, 34, 11, PALETTE["muted"])
+            detail_label = self.label(panel, source, 26, 272, 638, 34, 11, PALETTE["muted"])
+            self.source_badges[prefix] = (badge, detail_label)
             fields = {}
             for name, label, y in (("API_KEY", "密钥", 218), ("BASE_URL", "服务地址", 172), ("MODEL", "模型", 126)):
                 row_label = self.label(panel, label, 26, y + 3, 78, 24, 11, PALETTE["text"])
@@ -130,15 +132,15 @@ class SettingsController(NSObject):
                 self.openai_thinking_preset.setAction_("thinkingPresetChanged:")
                 self.openai_thinking_preset.setAccessibilityLabel_("OpenAI 思考参数预设")
                 self.openai_thinking_preset.setToolTip_(
-                    "选择常见服务的关思考参数，或选「自动适配」按地址/模型自动选择（如 DeepSeek 自动发 thinking=disabled）。")
+                    "选择常见服务的思考模式预设（如关思考、DeepSeek Flash 低思考），或选「自动适配」按地址/模型自动选择；开启思考时会自动提高输出额度。")
                 panel.addSubview_(self.openai_thinking_preset)
                 self.openai_extra_body = A.NSTextField.alloc().initWithFrame_(NSMakeRect(306, 80, 358, 30))
                 self.style_field(self.openai_extra_body)
                 self.openai_extra_body.setDelegate_(self)
-                self.openai_extra_body.setPlaceholderString_("留空自动适配（DeepSeek 自动关思考）")
+                self.openai_extra_body.setPlaceholderString_("留空自动适配（开启思考时自动提高输出额度）")
                 self.openai_extra_body.setAccessibilityLabel_("OpenAI 思考参数 JSON")
                 self.openai_extra_body.setToolTip_(
-                    "对应 OPENAI_EXTRA_BODY（JSON 对象）；测试连接立即使用当前值，保存后重启生效。")
+                    "对应 OPENAI_EXTRA_BODY（JSON 对象）；测试连接立即使用当前值，开启思考时自动提升 max_tokens，保存后后台刷新生效。")
                 self.openai_extra_env_locked = userconfig.source_of("OPENAI_EXTRA_BODY") == "环境变量"
                 extra_initial = values.get("OPENAI_EXTRA_BODY", "").strip()
                 extra_display = (userconfig.get("OPENAI_EXTRA_BODY").strip()
@@ -162,11 +164,11 @@ class SettingsController(NSObject):
                     str(value) for value in range(styles.MIN_PER_TONE, styles.MAX_PER_TONE + 1)])
                 self.candidate_count.selectItemWithTitle_(str(styles.PER_TONE))
                 self.candidate_count.setAccessibilityLabel_("每种话术候选数，1 到 5 条")
-                self.candidate_count.setToolTip_("每种话术生成的候选回复条数；保存后重启生效。")
+                self.candidate_count.setToolTip_("每种话术生成的候选回复条数；保存后立即生效。")
                 self.candidate_count.setTarget_(self)
                 self.candidate_count.setAction_("candidateCountChanged:")
                 panel.addSubview_(self.candidate_count)
-                self.label(panel, "条（保存后重启生效）", 258, 45, 170, 20, 11, PALETTE["muted"])
+                self.label(panel, "条（保存后立即生效）", 258, 45, 170, 20, 11, PALETTE["muted"])
                 self.initial["JEV_CANDIDATES_PER_TONE"] = str(styles.PER_TONE)
                 if userconfig.source_of("JEV_CANDIDATES_PER_TONE") == "环境变量":
                     self.candidate_count.setEnabled_(False)
@@ -202,8 +204,11 @@ class SettingsController(NSObject):
         priority_surface.setFrame_(NSMakeRect(24, 74, 710, 44))
         view.addSubview_(priority_surface)
         self.label(view, "优先级：环境变量 > 用户 env > 项目 .env > 内置；两组生成密钥同时存在时 OpenAI 优先。\n清空此文件的密钥不屏蔽其他来源；切换服务需清除原来源中的优先密钥。", 36, 80, 686, 32, 11, PALETTE["muted"])
-        self.status = self.label(view, "测试会发送固定问候语，不读取聊天内容；可能产生少量服务费用。", 24, 26, 550, 38, 11, PALETTE["muted"])
+        self.status = self.label(view, "测试会发送固定问候语，不读取聊天内容；可能产生少量服务费用。", 24, 26, 444, 38, 11, PALETTE["muted"])
         self.set_status(self.status.stringValue())
+        self.reload_button = self.button(view, "刷新配置", "reloadConfig:", 478, 29, 114)
+        self.reload_button.setToolTip_("从配置文件重新加载并在后台刷新模型与话术配置，无需重启应用。")
+        self.controls.append(self.reload_button)
         self.save_button = self.button(view, "保存配置", "saveSettings:", 602, 29, 132, True)
         self.controls.append(self.save_button)
         self.window.center()
@@ -561,7 +566,7 @@ class SettingsController(NSObject):
         self.set_status("会话记录与背景已修改，点击「保存配置」后生效。")
 
     def candidateCountChanged_(self, sender):
-        self.set_status("候选数量已修改，点击「保存配置」后重启生效。")
+        self.set_status("候选数量已修改，点击「保存配置」后立即生效。")
 
     def textDidChange_(self, notification):
         if notification is not None and notification.object() == getattr(self, "tone_prompt_editor", None):
@@ -622,30 +627,132 @@ class SettingsController(NSObject):
             combo.deselectItemAtIndex_(0)
             combo.setStringValue_(getattr(self, "model_before_popup", ""))
         else:
-            self.set_status("模型已修改，请重新测试；保存后重启生效。")
+            self.set_status("模型已修改，可先测试连接；点击「保存配置」后后台自动生效。")
 
     @objc.python_method
     def current_source(self, prefix):
         if prefix == "TYPESAFE":
             source = userconfig.source_of("TYPESAFE_API_KEY", "JEV_API_KEY")
-            summary = ("本次启动：正在使用自己的 Jev 密钥" if source != "none"
-                       else "本次启动：正在使用本地判断模型，未使用 Jev 密钥")
+            summary = ("当前生效：正在使用自己的 Jev 密钥" if source != "none"
+                       else "当前生效：正在使用本地判断模型，未使用 Jev 密钥")
         else:
             oai = userconfig.provider("OPENAI")
             anth = userconfig.provider("ANTHROPIC")
             selected = "OPENAI" if oai["key"] else "ANTHROPIC" if anth["key"] else None
             if selected:
                 name = "OpenAI 兼容" if selected == "OPENAI" else "Anthropic 兼容"
-                summary = "本次启动：正在使用自己的密钥（" + name + "）"
-                source = (oai if selected == "OPENAI" else anth)["source"]
+                active = oai if selected == "OPENAI" else anth
+                model_note = f" · {active['model']}" if active.get("model") else ""
+                summary = f"当前生效：自己的密钥（{name}{model_note}）"
+                source = active["source"]
                 if selected != prefix:
                     source += "；本页服务当前未启用"
             else:
-                summary = ("本次启动：正在使用内置共享密钥" if builtin.API_KEY
-                           else "本次启动：未配置生成密钥")
+                summary = ("当前生效：正在使用内置共享密钥" if builtin.API_KEY
+                           else "当前生效：未配置生成密钥")
                 source = "应用内置" if builtin.API_KEY else "none"
-        detail = "来源：" + source.replace(str(Path.home()), "~") + "\n以下编辑内容保存后，需重启应用才会生效。"
+        detail = "来源：" + source.replace(str(Path.home()), "~") + "\n保存配置或点击「刷新配置」即可后台生效，无需重启。"
         return summary, detail
+
+    @objc.python_method
+    def refresh_source_banners(self):
+        for prefix, (badge, detail_label) in getattr(self, "source_badges", {}).items():
+            summary, detail = self.current_source(prefix)
+            badge.setStringValue_(summary)
+            detail_label.setStringValue_(detail)
+
+    @objc.python_method
+    def _reload_form_from_disk(self):
+        """Sync Settings form fields with the latest env file on disk."""
+        from apps import registry
+        import chat_context
+        self.original = config.read_document(self.path)
+        values = userconfig.parse_env_file(self.path)
+        self.file_values = values
+        for prefix in config.PREFIXES:
+            for name in config.FIELDS:
+                field = self.fields[prefix][name]
+                default = "" if name == "API_KEY" else config.DEFAULTS[prefix][name == "MODEL"]
+                value = values.get(f"{prefix}_{name}", default)
+                if name == "API_KEY" and ("$(" in value or "`" in value):
+                    value = ""
+                field.setStringValue_(value)
+                self.initial[f"{prefix}_{name}"] = value
+        if hasattr(self, "openai_extra_body") and not getattr(self, "openai_extra_env_locked", False):
+            extra_val = values.get("OPENAI_EXTRA_BODY", "").strip()
+            self.openai_extra_body.setStringValue_(extra_val)
+            self._sync_thinking_preset(extra_val)
+            self.initial["OPENAI_EXTRA_BODY"] = extra_val
+        if hasattr(self, "candidate_count"):
+            self.candidate_count.selectItemWithTitle_(str(styles.PER_TONE))
+            self.initial["JEV_CANDIDATES_PER_TONE"] = str(styles.PER_TONE)
+        if hasattr(self, "history_switch") and self.history_switch.isEnabled():
+            enabled = userconfig.get("JEV_HISTORY") == "1"
+            self.history_switch.setState_(A.NSOnState if enabled else A.NSOffState)
+            self.initial["JEV_HISTORY"] = "1" if enabled else "0"
+        if hasattr(self, "context_count") and self.context_count.isEnabled():
+            try:
+                count = chat_context.message_limit(userconfig.get("JEV_CONTEXT_MESSAGES") or "20")
+            except ValueError:
+                count = 20
+            self.context_count.setStringValue_(str(count))
+            self.initial["JEV_CONTEXT_MESSAGES"] = str(count)
+        if hasattr(self, "tone_prompt_drafts") and not getattr(self, "tone_env_locked", False):
+            self.tone_prompt_initial = dict(styles.PRESETS)
+            self.tone_prompt_drafts = dict(styles.PRESETS)
+            defaults = styles.default_slots()
+            self.initial[styles.DEFAULT_SLOTS_VAR] = styles.format_default_slots(defaults)
+            self._refresh_tone_pickers(
+                selected=getattr(self, "tone_prompt_selected", None),
+                default_slots=defaults)
+        if hasattr(self, "app_switches"):
+            enabled_apps = set(registry.enabled_app_keys())
+            for key, btn in self.app_switches.items():
+                if btn.isEnabled():
+                    btn.setState_(A.NSControlStateValueOn if key in enabled_apps else A.NSControlStateValueOff)
+            self.initial[registry.ENABLED_APPS_VAR] = registry.format_enabled_apps(enabled_apps)
+        self.refresh_source_banners()
+        self.refresh_offline_section()
+
+    @objc.python_method
+    def on_runtime_config_reloaded(self, summary=None):
+        """Called on main thread after HUD finishes a background config reload."""
+        self.refresh_source_banners()
+        self.refresh_offline_section()
+        if not self.busy and not self.changed():
+            self._reload_form_from_disk()
+            if summary and summary.get("reason") == "auto":
+                self.set_status(f"检测到外部配置变更，已在后台自动刷新（{summary['model']}）。", "success")
+
+    def reloadConfig_(self, sender):
+        if self.busy:
+            return
+        self.window.makeFirstResponder_(None)
+        if self.changed():
+            alert = A.NSAlert.alloc().init()
+            alert.setMessageText_("放弃当前未保存的修改并刷新配置？")
+            alert.setInformativeText_("将从配置文件重新读取并在后台生效；当前窗口内尚未保存的编辑会被覆盖。")
+            alert.addButtonWithTitle_("刷新配置")
+            alert.addButtonWithTitle_("取消")
+            if alert.runModal() != A.NSAlertFirstButtonReturn:
+                return
+        if self.hud and hasattr(self.hud, "_start_config_reload"):
+            self.set_status("正在后台刷新配置…")
+
+            def done(summary, error):
+                if error:
+                    self.set_status(f"刷新配置失败：{error[:80]}", "error")
+                    return
+                self._reload_form_from_disk()
+                model_text = summary["model"] if summary else ""
+                self.set_status(f"配置已在后台刷新生效（{model_text}），无需重启。", "success")
+
+            self.hud._start_config_reload(reason="manual", on_done=done)
+        else:
+            userconfig.reload()
+            styles.reload()
+            self._reload_form_from_disk()
+            self.set_status("已从配置文件重新加载。", "success")
 
     @objc.python_method
     def label(self, view, text, x, y, w, h, size=13, color=None):
@@ -759,9 +866,18 @@ class SettingsController(NSObject):
             self.set_status("保存失败：请检查文件权限及可用磁盘空间。", "error")
             return
         self.file_values["JUDGE_BACKEND"] = "local"
-        self.refresh_offline_section()
-        self.set_status("已启用离线判断（写入 JUDGE_BACKEND=local）。请退出并重新打开应用，预热时开始下载。",
-                        "success")
+        if self.hud is not None:
+            self.hud._config_stamp = userconfig.config_stamp()
+        if self.hud and hasattr(self.hud, "_start_config_reload"):
+            self.hud._start_config_reload(
+                reason="settings",
+                on_done=lambda _s, _e: self.refresh_offline_section())
+            self.set_status("已启用离线判断（写入 JUDGE_BACKEND=local），正在后台刷新并开始预热下载。",
+                            "success")
+        else:
+            userconfig.reload()
+            self.refresh_offline_section()
+            self.set_status("已启用离线判断（写入 JUDGE_BACKEND=local）。", "success")
 
     @objc.python_method
     def show(self):
@@ -802,10 +918,10 @@ class SettingsController(NSObject):
         preset_map = dict(EXTRA_BODY_PRESETS)
         if title in preset_map:
             self.openai_extra_body.setStringValue_(preset_map[title])
-            self.set_status("配置已修改，请重新测试；保存后重启生效。")
+            self.set_status("思考参数已修改，可先测试连接；点击「保存配置」后后台自动生效。")
         else:
             self.window.makeFirstResponder_(self.openai_extra_body)
-            self.set_status('请输入合法 JSON 对象（如 {"thinking": {"type": "disabled"}}），留空自动适配。')
+            self.set_status('请输入合法 JSON 对象（如 {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}），留空自动适配。')
 
     @objc.python_method
     def values(self, prefix):
@@ -848,13 +964,13 @@ class SettingsController(NSObject):
             return
         if hasattr(self, "openai_extra_body") and field == self.openai_extra_body:
             self._sync_thinking_preset(str(field.stringValue()))
-            self.set_status("配置已修改，请重新测试；保存后重启生效。")
+            self.set_status("配置已修改，可先测试连接；点击「保存配置」后后台自动生效。")
             return
         for fields in self.fields.values():
             if field in (fields["API_KEY"], fields["BASE_URL"]):
                 combo = fields["MODEL"]
                 self.set_models(combo, [])
-        self.set_status("配置已修改，请重新测试；保存后重启生效。")
+        self.set_status("配置已修改，可先测试连接；点击「保存配置」后后台自动生效。")
 
     def saveSettings_(self, sender):
         from chat_context import message_limit
@@ -934,10 +1050,32 @@ class SettingsController(NSObject):
                      | set(tone_changes)
                      | ({"JEV_ENABLED_APPS"} if app_change is not None else set()))
         model_changes = changes.keys() - live_keys
-        if model_changes and not (live_keys or backgrounds):
-            self.set_status("已保存。请退出并重新打开应用；当前会话继续使用启动时的配置。", "success")
+        if model_changes:
+            if self.hud is not None:
+                self.hud._config_stamp = userconfig.config_stamp()
+            if self.hud and hasattr(self.hud, "_start_config_reload"):
+                self.set_status("已保存，正在后台刷新模型配置…")
+
+                def after_reload(summary, error):
+                    if error:
+                        self.set_status(f"配置已保存，但后台刷新失败：{error[:60]}", "error")
+                        return
+                    self.refresh_source_banners()
+                    self.refresh_offline_section()
+                    model_text = summary["model"] if summary else ""
+                    self.set_status(f"配置已保存并在后台刷新生效（{model_text}），无需重启。", "success")
+
+                self.hud._start_config_reload(reason="settings", on_done=after_reload)
+            else:
+                userconfig.reload()
+                styles.reload()
+                self.refresh_source_banners()
+                self.refresh_offline_section()
+                self.set_status("配置已保存并立即生效。", "success")
         else:
-            self.set_status("话术、会话与软件设置已保存并立即生效。" + ("模型配置需退出并重新打开应用。" if model_changes else ""), "success")
+            if self.hud is not None:
+                self.hud._config_stamp = userconfig.config_stamp()
+            self.set_status("话术、会话与软件设置已保存并立即生效。", "success")
 
     def fetchModels_(self, sender):
         self.start_request(sender.tag(), True)
@@ -1008,7 +1146,7 @@ class SettingsController(NSObject):
             self.set_models(combo, result["models"])
             self.set_status(f"已获取 {len(result['models'])} 个模型。请从下拉列表选择或手填，再测试连接。", "success")
         else:
-            self.set_status("连接成功：所填服务与模型返回了有效结果。配置尚需保存并重启生效。", "success")
+            self.set_status("连接成功：所填服务与模型返回了有效结果。点击「保存配置」即可后台生效。", "success")
 
     def windowShouldClose_(self, sender):
         if self.busy:

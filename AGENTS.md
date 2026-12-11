@@ -15,8 +15,8 @@
   uv run python src/generate.py --check            # 生成层凭据解析
   ```
 
-- 日志：`~/Library/Logs/jev-jarvis.log`，分阶段耗时（读屏/判断/生成/排序/端到端）。**刻意不含消息正文与候选文字**（用户可放心贴 issue），只在事件发生时打、不在每跳打；首次调用标注「首次」。
-- 发版：版本号只有 `pyproject.toml` 一处，**改完必须 `uv lock`**——uv.lock 也记录版本号，CI 的 `uv run --locked` 校验不同步直接红灯（0.6.1 实测：tag 已发、master CI 连红三个 commit）；两条等价路径——推 tag（`git tag vX.Y.Z && git push origin vX.Y.Z`，须与 pyproject 版本一致，Release workflow 在 CI 自动构建+发布）或本地 `./packaging/release.sh --publish` 从**干净 worktree** 构建（zip 解压回验+SHA256+gh release）；无 Apple 公证，首次打开要教右键。资产命名统一 `jev-jarvis-macos-` 前缀：版本包 `jev-jarvis-macos-v<版本>.zip`、稳定名 `jev-jarvis-macos-latest.zip`（README 下载链接靠它，改名必须三处同步：release.sh + README + 当期 release notes）。公告草稿：Release Drafter 随 master push 自动按 PR 标签维护 draft，发版时对照校对（draft 实际可能不存在，#121 发版日实测——缺失就手写）。**发版前必核验 README 口径**：当版用户可见行为/数字的变化逐项同步进 README（功能描述、平台支持表、话术数量、已知限制、下一步清单），过时措辞（如「fork 实验分支」「本分支」「个人截图不随代码提交」这类时效句）当版清掉；公告两件套 `docs/release-notes-vX.Y.Z.md`（GitHub Release 正文源，图用相对路径，发 release 时换 raw 链接）+ 对应图文宣传稿（命名对齐 `docs/` 内既有文件）随发版产出，口径以核对后的 README 为准，不另编数字。GitHub Releases 页面发布同版本标签也会触发构建，补齐本仓库的附件。**Homebrew tap 同步**仅用于上游原仓库的本地发布；本项目通过 GitHub Releases 分发。
+- 日志：`~/Library/Logs/javi.log`，分阶段耗时（读屏/判断/生成/排序/端到端）。**刻意不含消息正文与候选文字**（用户可放心贴 issue），只在事件发生时打、不在每跳打；首次调用标注「首次」。
+- 发版：版本号只有 `pyproject.toml` 一处，**改完必须 `uv lock`**——uv.lock 也记录版本号，CI 的 `uv run --locked` 校验不同步直接红灯（0.6.1 实测：tag 已发、master CI 连红三个 commit）；两条等价路径——推 tag（`git tag vX.Y.Z && git push origin vX.Y.Z`，须与 pyproject 版本一致，Release workflow 在 CI 自动构建+发布）或本地 `./packaging/release.sh --publish` 从**干净 worktree** 构建（zip 解压回验+SHA256+gh release）；无 Apple 公证，首次打开要教右键。资产命名统一 `javi-macos-` 前缀：版本包 `javi-macos-v<版本>.zip`、稳定名 `javi-macos-latest.zip`（README 下载链接靠它，改名必须三处同步：release.sh + README + 当期 release notes）。公告草稿：Release Drafter 随 master push 自动按 PR 标签维护 draft，发版时对照校对（draft 实际可能不存在，#121 发版日实测——缺失就手写）。**发版前必核验 README 口径**：当版用户可见行为/数字的变化逐项同步进 README（功能描述、平台支持表、话术数量、已知限制、下一步清单），过时措辞（如「fork 实验分支」「本分支」「个人截图不随代码提交」这类时效句）当版清掉；公告两件套 `docs/release-notes-vX.Y.Z.md`（GitHub Release 正文源，图用相对路径，发 release 时换 raw 链接）+ 对应图文宣传稿（命名对齐 `docs/` 内既有文件）随发版产出，口径以核对后的 README 为准，不另编数字。GitHub Releases 页面发布同版本标签也会触发构建，补齐本仓库的附件。**Homebrew tap 同步**仅用于上游原仓库的本地发布；本项目通过 GitHub Releases 分发。
 - 认领协议：动任何 issue 的代码前，先按 [CONTRIBUTING.md](CONTRIBUTING.md) 完成认领三步自检 + 评论认领 + 设 assignee——多人多 AI 并行扫 issue，不认领必撞车。
 
 ## 架构与硬约束
@@ -29,7 +29,7 @@
 - **本地推理用 float16**：MPS 对 bfloat16 算子覆盖不全会走慢路径（实测 ~1.4s vs ~0.75s，准确率不变）。
 - **OCR 用 Vision**：语言只留 `zh-Hans`（多加 en-US 逐块一致却慢 30%）、Accurate 档（Fast 漏字）、语言校正开着、别缩 ROI（丢上下文）。**采集只走带 3s 超时的 `screencapture` 子进程**（#83：macOS 27 上 `CGWindowListCreateImage` 会在 ScreenCaptureKit 内无限卡死，Python 线程无法取消；进程内 1x nominal 快路径已删除，**别改回去**）。代价：采集 ~130–270ms（原 4–29ms）、retina 下 OCR 按 2x 像素跑（原 1x ~100ms → 2x ~140ms+）；布局常量全是归一化的，不受影响。临时 PNG 必须经 `_load_png_image` 落成独立内存图像再删临时目录（懒加载 CGImage 失去像素会误判输入区漂移）。
 - **HTTP 走 keep-alive 池**（`generate.py` 的 `http_post_json`，judge_jev 共用）：每次 urllib.urlopen 新建 DNS+TCP+TLS 白付 ~0.1–0.3 s。网络异常换新连接重试一次；>=300 按 `urllib.error.HTTPError` 形状抛（调用方 `e.read()` 拿正文），不跟随重定向。
-- **配置只有 env 一种格式**（无 config.json）：`~/.config/jev-jarvis/env` 等，**凭据解析以 key 为准**——提供 key 的来源同时决定端点和模型。不提供第二种配置文件格式是有意为之。
+- **配置只有 env 一种格式**（无 config.json）：`~/.config/javi/env` 等（向下兼容读取 `~/.config/jev-jarvis/env`），**凭据解析以 key 为准**——提供 key 的来源同时决定端点和模型。不提供第二种配置文件格式是有意为之。
 - 两种启动方式（`start.command` / `.app`）必须同 Python 3.12（包跟 `.python-version` 走）；`.app` 是「启动器包」（不冻结 torch，首次启动 uv 建 venv）。
 
 ## 已知的坑

@@ -16,8 +16,8 @@ import urllib.parse
 import userconfig
 from chat_context import message_limit
 from generate import (
-    _endpoint, base_is_verbatim_action, http_post_json, jev_request_url,
-    parse_extra_body, Generator, ThinkingOnlyError,
+    _endpoint, base_is_verbatim_action, build_request_body, http_post_json,
+    jev_request_url, parse_extra_body, Generator, ThinkingOnlyError,
 )
 import styles
 
@@ -183,15 +183,13 @@ def test_connection(prefix: str, base: str, key: str, model: str, extra: dict | 
             raise ValueError("服务返回了响应，但未返回有效判断结果。")
         return
     api = "anthropic" if prefix == "ANTHROPIC" else "openai"
-    body = {"model": model, "max_tokens": 300, "temperature": 0.9,
-            "messages": [{"role": "user", "content": "请只回复：连接成功"}]}
+    body = build_request_body(
+        model, [{"role": "user", "content": "请只回复：连接成功"}], extra, api=api)
     headers = {"content-type": "application/json"}
     if api == "anthropic":
-        body.update(extra or {})
         body.update(model=model)
         headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
     else:
-        body.update(extra or {})
         # Testing must exercise the model the user selected, not an extra-body override.
         body.update(model=model, stream=False)
         headers["authorization"] = f"Bearer {key}"
@@ -216,7 +214,7 @@ def error_message(error: Exception) -> str:
             return "HTTP 400：请求参数不被该模型或接口支持，请检查「思考参数」或模型名称。"
         return f"HTTP {error.code}：请检查地址、密钥及模型权限。"
     if isinstance(error, ThinkingOnlyError):
-        return "模型只返回了思考内容，没有正文；请关闭思考模式或更换模型。"
+        return "模型只返回了思考内容，没有正文；请调高 max_tokens、改用低思考或关闭思考模式。"
     reason = getattr(error, "reason", error)
     if isinstance(reason, socket.gaierror):
         return "域名解析失败：请检查服务地址拼写与本机 DNS（换 114.114.114.114 等公共 DNS 可辅助判断）。"

@@ -106,7 +106,7 @@ try:
         assert userconfig.parse_env_file(path)['OPENAI_EXTRA_BODY'] == '{"thinking": {"type": "disabled"}}'
         assert '# keep\nJEV_TONES="名字=说明"\n' in path.read_text()
         assert path.stat().st_mode & 0o777 == 0o600
-        assert not userconfig.get('OPENAI_API_KEY'), 'must not hot reload'
+        assert userconfig.get('OPENAI_API_KEY') == 'test-only-key', 'save must hot reload model config'
         assert not c.changed()
         # Editing or resetting any built-in tone only affects the unsaved draft.
         for tone in styles.BUILTIN:

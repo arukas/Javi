@@ -51,21 +51,21 @@ grep -qx -- '--latest' "$area/upload"
 grep -qx -- '--verify-tag' "$area/upload"
 [[ "$(grep -c '^- fixture ' "$area/notes")" = 20 ]]
 grep -qx -- '- fixture 25' "$area/notes"
-unzip -q dist/jev-jarvis-macos-latest.zip -d "$area/unpack"
-app="$area/unpack/jev-jarvis.app/Contents"
+unzip -q dist/javi-macos-latest.zip -d "$area/unpack"
+app="$area/unpack/Javi.app/Contents"
 cmp NOTICE "$app/Resources/app/NOTICE"
 cmp PRIVACY.md "$app/Resources/app/PRIVACY.md"
-[[ -s "$app/Resources/AppIcon.icns" && -x "$app/MacOS/jev-jarvis" ]]
-[[ "$(lipo -archs "$app/MacOS/jev-jarvis")" = "arm64" ]]
+[[ -s "$app/Resources/AppIcon.icns" && -x "$app/MacOS/javi" ]]
+[[ "$(lipo -archs "$app/MacOS/javi")" = "arm64" ]]
 [[ -z "$(find "$app/Resources/app/src" -name __pycache__ -print)" ]]
 (cd dist && shasum -a 256 -c SHA256SUMS)
-cmp dist/jev-jarvis-macos-v*.zip dist/jev-jarvis-macos-latest.zip
+cmp dist/javi-macos-v*.zip dist/javi-macos-latest.zip
 
 # Exercise a web release, an interrupted upload and a redelivered event on the built bundle.
 printf '#!/bin/sh\nexit 0\n' > packaging/build_app.sh
 export GITHUB_EVENT_NAME=release
-versioned="jev-jarvis-macos-$tag.zip"
-stable="jev-jarvis-macos-latest.zip"
+versioned="javi-macos-$tag.zip"
+stable="javi-macos-latest.zip"
 echo '{"isDraft":false,"assets":[]}' > "$area/release.json"
 ./packaging/release.sh --publish > "$area/web.log"
 for file in "$versioned" "$stable" SHA256SUMS; do grep -Fxq "$repo/dist/$file" "$area/upload"; done
@@ -106,19 +106,19 @@ project_manifest() {
 }
 project_manifest > "$area/before"
 fixture_home="$area/home"
-environment="$fixture_home/Library/Application Support/jev-jarvis/venv"
+environment="$fixture_home/Library/Application Support/javi/venv"
 mkdir -p "$fixture_home/.local/bin"
 ln -s "$(command -v uv)" "$fixture_home/.local/bin/uv"
 uv venv --offline --python "$JEV_TEST_PYTHON" "$environment" --quiet
 launches=()
 for n in 1 2; do
-    env HOME="$fixture_home" UV_CACHE_DIR="$area/uv-cache" "$app/MacOS/jev-jarvis" &
+    env HOME="$fixture_home" UV_CACHE_DIR="$area/uv-cache" "$app/MacOS/javi" &
     launches+=("$!")
 done
 failed=0
 for pid in "${launches[@]}"; do wait "$pid" || failed=1; done
-if ((failed)); then cat "$fixture_home/Library/Logs/jev-jarvis.log"; exit 1; fi
-[[ "$(grep -c '^fixture ready$' "$fixture_home/Library/Logs/jev-jarvis.log")" = 2 ]]
+if ((failed)); then cat "$fixture_home/Library/Logs/javi.log"; exit 1; fi
+[[ "$(grep -c '^fixture ready$' "$fixture_home/Library/Logs/javi.log")" = 2 ]]
 project_manifest > "$area/after"
 cmp "$area/before" "$area/after"
 
@@ -129,7 +129,7 @@ ps -p "$PPID" -o comm= > "$FIXTURE_AREA/parent"
 exit 23
 CHILD
 rc=0
-"$app/MacOS/jev-jarvis" || rc=$?
+"$app/MacOS/javi" || rc=$?
 [[ $rc = 23 ]]
-grep -q 'jev-jarvis$' "$area/parent"
+grep -q 'javi$' "$area/parent"
 echo 'Bundle, launcher lifetime, release notes and upload arguments passed.'

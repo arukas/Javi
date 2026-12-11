@@ -329,8 +329,9 @@ _LABEL_RE = _compile_label_re()
 
 
 def reload() -> None:
-    """Reload custom/overridden tones in place so live settings saves apply immediately."""
-    global _LABEL_RE
+    """Reload custom/overridden tones and candidate count in place for live config refresh."""
+    global _LABEL_RE, PER_TONE
+    PER_TONE = candidate_count(userconfig.get("JEV_CANDIDATES_PER_TONE"))
     REJECTED_TONES.clear()
     fresh_custom = _custom_tones()
     CUSTOM.clear()

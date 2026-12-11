@@ -539,7 +539,7 @@ class HudReplyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / 'home'
-            expected = home / 'Library/Application Support/jev-jarvis/conversations.json'
+            expected = home / 'Library/Application Support/javi/conversations.json'
             with patch.object(Path, 'home', return_value=home):
                 self.h.conversations = chat_context.Conversations()
                 self.assertEqual(self.h.conversations.path, expected)

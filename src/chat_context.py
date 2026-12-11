@@ -150,11 +150,28 @@ def context_text(messages, target: int, limit: int = 20, background: str = "",
     return header
 
 
+def _default_conversations_path():
+    from pathlib import Path
+    import os
+    import shutil
+    primary = Path.home() / 'Library/Application Support/javi/conversations.json'
+    if primary.exists():
+        return primary
+    legacy = Path.home() / 'Library/Application Support/jev-jarvis/conversations.json'
+    if legacy.is_file():
+        try:
+            primary.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(legacy, primary)
+            os.chmod(primary, 0o600)
+        except OSError:
+            return legacy
+    return primary
+
+
 class Conversations:
     """Atomic, private local data; no network and no writes from model workers."""
 
     def __init__(self, path=None):
-        from pathlib import Path
         self._anchors = {}
         self._title_match = None
         self.data = {}
@@ -163,7 +180,7 @@ class Conversations:
         self._stamp = object()
         # One home for source runs and the packaged app alike — the directory that already
         # holds the venv and the env fallback (userconfig.config_dirs); tests pass paths.
-        self.path = path or Path.home() / 'Library/Application Support/jev-jarvis/conversations.json'
+        self.path = path or _default_conversations_path()
         self.reload()
 
     def _file_stamp(self, fd=None):

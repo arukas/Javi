@@ -67,7 +67,7 @@ from Foundation import (NSMutableAttributedString, NSMakeRange, NSMakeRect,
 sys.path.insert(0, str(Path(__file__).parent))
 import userconfig  # noqa: E402
 
-userconfig.load()   # ~/.config/jev-jarvis/env -> os.environ (Finder apps inherit none)
+userconfig.load()   # ~/.config/javi/env -> os.environ (Finder apps inherit none)
 
 from perception import (  # noqa: E402
     find_wechat_window,
@@ -85,6 +85,7 @@ from apps.registry import (  # noqa: E402  按前台 App 分发（各支持平�
 import judge  # noqa: E402  (model_cached / model_disk_usage: the #38 onboarding + settings)
 from judge import (CloudJudgeError, LowMemoryError, ModelNotDownloadedError,  # noqa: E402
                    make_judge)
+import generate  # noqa: E402
 from generate import BUILTIN_SOURCE, Generator, load_credentials  # noqa: E402
 import styles  # noqa: E402
 import fill  # noqa: E402
@@ -110,6 +111,7 @@ SETTLE_S = 0.8           # upper bound on the settle wait (anti-flood; unchanged
 EARLY_SETTLE_S = 0.50    # the gate may open this early …
 STABLE_READS = 2         # … but only after this many consecutive unchanged reads
 MIN_GAP_S = 2.0          # never restart analysis faster than this
+CONFIG_WATCH_INTERVAL_S = 2.5  # lightweight stat() cadence for background config auto-reload
 IDLE_STATUS = "等待聊天应用消息…"   # the resting status line (also set at build time)
 WARM_STATUS = "判断模型加载中…（首次需下载，可能数分钟）"  # shown while judge warm-up runs
 
@@ -139,11 +141,11 @@ GROUP_GAP = 10            # between one group's rows and the next group's dropdo
 BOTTOM_PAD = 14           # below the last group
 
 
-LOG_PATH = Path.home() / "Library" / "Logs" / "jev-jarvis.log"
+LOG_PATH = Path.home() / "Library" / "Logs" / "javi.log"
 
 
 def _log(msg: str) -> None:
-    """One line per stage: to stdout, and into ~/Library/Logs/jev-jarvis.log.
+    """One line per stage: to stdout, and into ~/Library/Logs/javi.log.
 
     "It feels slow" is not actionable on its own, so every analysis prints what each stage
     cost; that is the whole point of this function. Deliberately **no message text and no
@@ -312,6 +314,12 @@ class HudController(NSObject):
                                         # read, give up after EMPTY_FRAME_REUSE_S
         self._last_origin = None      # last applied panel origin
         self._pending_origin = None   # candidate origin awaiting confirmation
+        self._reload_lock = threading.Lock()
+        self._reloading_config = False
+        self._reload_pending_reason = None
+        self._config_stamp = userconfig.config_stamp()
+        self._next_config_check_ts = time.monotonic() + CONFIG_WATCH_INTERVAL_S
+        self._config_watch_enabled = True
         self._build_panel()
         self._build_overlay()
         self._expanded_h = self.panel.frame().size.height
@@ -336,7 +344,7 @@ class HudController(NSObject):
         # title bar above a white panel.
         self.panel.setAppearance_(NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameAqua))
         self.panel.setBackgroundColor_(NSColor.clearColor())
-        self.panel.setTitle_("jev-jarvis")
+        self.panel.setTitle_("Javi")
         self.panel.setHidesOnDeactivate_(False)
         self.panel.setBecomesKeyOnlyIfNeeded_(True)
 
@@ -562,32 +570,7 @@ class HudController(NSObject):
 
             slot_rows = []
             for row in range(styles.PER_TONE):
-                tag = slot * styles.PER_TONE + row
-                row_box = self._make_surface(8, PALETTE["row"], PALETTE["edge"])
-                row_box.setHidden_(True)
-                view.addSubview_(row_box)
-                prob = self._make_label(CAND_PROB_X, 0, CAND_PROB_W, 32,
-                                        size=10, color=PALETTE["green"], bold=True)
-                prob.cell().setWraps_(True)
-                text = self._make_label(CAND_TEXT_X, 0, CAND_TEXT_W, 18,
-                                        size=11, color=PALETTE["text"])
-                text.cell().setWraps_(True)
-                text.cell().setLineBreakMode_(AppKit.NSLineBreakByWordWrapping)
-                if hasattr(text.cell(), "setMaximumNumberOfLines_"):
-                    text.cell().setMaximumNumberOfLines_(0)
-                copy_btn = self._make_button(CAND_BTN_X, 0, CAND_BTN_W, CAND_BTN_H,
-                                             "复制", "copyCandidate:", tag)
-                fill_btn = self._make_button(CAND_BTN_X + CAND_BTN_W + CAND_BTN_GAP, 0,
-                                             CAND_BTN_W, CAND_BTN_H, "填入", "fillCandidate:", tag)
-                track = self._make_surface(2, PALETTE["track"])
-                fill_bar = self._make_surface(2, PALETTE["green"])
-                track.setHidden_(True)
-                fill_bar.setHidden_(True)
-                for c in (prob, text, copy_btn, fill_btn, track, fill_bar):
-                    view.addSubview_(c)
-                slot_rows.append({"box": row_box, "prob": prob, "text": text,
-                                  "btn": copy_btn, "fill_btn": fill_btn,
-                                  "track": track, "fill": fill_bar})
+                slot_rows.append(self._create_candidate_row(view, slot, row))
             self._rows.append(slot_rows)
 
         self.reanalyze_button = self._make_button(
@@ -623,6 +606,68 @@ class HudController(NSObject):
             self, "accessibilityDisplayChanged:",
             AppKit.NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, None)
         self.applyAccessibilityAppearance_(None)
+
+    @objc.python_method
+    def _create_candidate_row(self, view, slot: int, row: int) -> dict:
+        tag = slot * styles.PER_TONE + row
+        row_box = self._make_surface(8, PALETTE["row"], PALETTE["edge"])
+        row_box.setHidden_(True)
+        view.addSubview_(row_box)
+        prob = self._make_label(CAND_PROB_X, 0, CAND_PROB_W, 32,
+                                size=10, color=PALETTE["green"], bold=True)
+        prob.cell().setWraps_(True)
+        text = self._make_label(CAND_TEXT_X, 0, CAND_TEXT_W, 18,
+                                size=11, color=PALETTE["text"])
+        text.cell().setWraps_(True)
+        text.cell().setLineBreakMode_(AppKit.NSLineBreakByWordWrapping)
+        if hasattr(text.cell(), "setMaximumNumberOfLines_"):
+            text.cell().setMaximumNumberOfLines_(0)
+        copy_btn = self._make_button(CAND_BTN_X, 0, CAND_BTN_W, CAND_BTN_H,
+                                     "复制", "copyCandidate:", tag)
+        fill_btn = self._make_button(CAND_BTN_X + CAND_BTN_W + CAND_BTN_GAP, 0,
+                                     CAND_BTN_W, CAND_BTN_H, "填入", "fillCandidate:", tag)
+        track = self._make_surface(2, PALETTE["track"])
+        fill_bar = self._make_surface(2, PALETTE["green"])
+        track.setHidden_(True)
+        fill_bar.setHidden_(True)
+        for c in (prob, text, copy_btn, fill_btn, track, fill_bar):
+            view.addSubview_(c)
+        return {"box": row_box, "prob": prob, "text": text,
+                "btn": copy_btn, "fill_btn": fill_btn,
+                "track": track, "fill": fill_bar}
+
+    @objc.python_method
+    def _sync_candidate_rows(self):
+        """Resize candidate UI rows on the main thread when JEV_CANDIDATES_PER_TONE changes."""
+        self.cand_texts = [None] * (styles.MAX_SLOTS * styles.PER_TONE)
+        self._stream_rows = {}
+        if not getattr(self, "_rows", None) or not hasattr(self, "panel"):
+            return
+        view = self.panel.contentView()
+        created = False
+        for slot in range(styles.MAX_SLOTS):
+            while len(self._rows[slot]) < styles.PER_TONE:
+                self._rows[slot].append(self._create_candidate_row(view, slot, len(self._rows[slot])))
+                created = True
+            for row, r in enumerate(self._rows[slot]):
+                if row < styles.PER_TONE:
+                    tag = slot * styles.PER_TONE + row
+                    r["btn"].setTag_(tag)
+                    r["fill_btn"].setTag_(tag)
+                else:
+                    for c in (r["box"], r["prob"], r["text"], r["btn"], r["fill_btn"],
+                              r["track"], r["fill"]):
+                        c.setHidden_(True)
+            if getattr(self, "_dds", None) and slot < len(self._dds):
+                self._dds[slot].setToolTip_(
+                    f"点这里换话术（每种一组，各出 {styles.PER_TONE} 条；按当前聊天单独记忆）")
+        if created:
+            for button in (self.settings_button, self.calibration_button, self.ignore_button):
+                view.addSubview_(button)
+            self.applyAccessibilityAppearance_(None)
+        self._clear_candidates()
+        if not getattr(self, "_collapsed", False):
+            self._relayout()
 
     @objc.python_method
     def _build_overlay(self):
@@ -765,7 +810,7 @@ class HudController(NSObject):
         if close:
             close.setTarget_(self)
             close.setAction_("quitApp:")
-            close.setToolTip_("退出 jev-jarvis")
+            close.setToolTip_("退出 Javi")
         if mini:
             mini.setTarget_(self)
             mini.setAction_("collapsePanel:")
@@ -779,7 +824,7 @@ class HudController(NSObject):
         bar = AppKit.NSStatusBar.systemStatusBar()
         self.status_item = bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
         self.status_item.button().setTitle_("J")
-        self.status_item.button().setToolTip_("jev-jarvis · 聊天意图助手")
+        self.status_item.button().setToolTip_("Javi · 聊天意图助手")
 
         menu = AppKit.NSMenu.alloc().init()
         for title, action, key in (
@@ -789,12 +834,13 @@ class HudController(NSObject):
             ("固定在最前面", "toggleAlwaysOnTop:", ""),
             ("立即重新分析", "reanalyze:", ""),
             ("模型设置…", "openSettings:", ","),
+            ("刷新配置", "reloadConfig:", "r"),
             ("校准区域…", "calibrateMessages:", ""),
             ("恢复自动识别区域", "clearCalibration:", ""),
         ):
             menu.addItemWithTitle_action_keyEquivalent_(title, action, key)
         menu.addItem_(AppKit.NSMenuItem.separatorItem())
-        menu.addItemWithTitle_action_keyEquivalent_("退出 jev-jarvis", "quitApp:", "q")
+        menu.addItemWithTitle_action_keyEquivalent_("退出 Javi", "quitApp:", "q")
         for item in menu.itemArray():
             item.setTarget_(self)
         self.pause_item = menu.itemArray()[1]
@@ -849,6 +895,7 @@ class HudController(NSObject):
             self._calibration_saved = message.serialize()
             self._calibration_required = True
         self._calibrating = False
+        self._config_stamp = userconfig.config_stamp()
         self._retire_calibration_results()
         self._show()
         self.applyWaiting_("校准完成；请回到聊天窗口。调整分栏后请重新校准。"
@@ -870,6 +917,7 @@ class HudController(NSObject):
         self._input_calibration_saved = ""
         self._calibration_saved = ""
         self._calibration_required = False
+        self._config_stamp = userconfig.config_stamp()
         self._retire_calibration_results()
         self.applyWaiting_("已恢复自动识别区域")
 
@@ -1553,6 +1601,9 @@ class HudController(NSObject):
             self._busy = True
             threading.Thread(target=self._work, daemon=True).start()
 
+    def reloadConfig_(self, sender):
+        self._start_config_reload(reason="manual")
+
     def quitApp_(self, sender):
         AppKit.NSApplication.sharedApplication().terminate_(None)
 
@@ -1663,6 +1714,8 @@ class HudController(NSObject):
         # The chat app is gone or the read loop is gated (applyHidden_ keeps the panel up).
         if getattr(self, "_calibrating", False):
             return
+        if getattr(self, "_config_watch_enabled", False):
+            self._maybe_auto_reload_config()
         self._refresh_model_status()
         # Check activation before pause/busy/read-cadence gates.  The timer keeps
         # firing while OCR is in flight, so a quick chat app -> browser -> chat app
@@ -2892,6 +2945,167 @@ class HudController(NSObject):
         if not self._show_boxes and self._ov_panel.isVisible():
             self._ov_panel.orderOut_(None)
 
+    @objc.python_method
+    def _maybe_auto_reload_config(self):
+        """Watch env files cheaply via stat() and trigger background reload on external edits."""
+        if not getattr(self, "_config_watch_enabled", False):
+            return
+        now = time.monotonic()
+        if now < getattr(self, "_next_config_check_ts", 0.0):
+            return
+        self._next_config_check_ts = now + CONFIG_WATCH_INTERVAL_S
+        if getattr(self, "_reloading_config", False):
+            return
+        stamp = userconfig.config_stamp()
+        if stamp != getattr(self, "_config_stamp", None):
+            self._config_stamp = stamp
+            self._start_config_reload(reason="auto")
+
+    @objc.python_method
+    def _rebuild_judge(self):
+        """Rebuild the judge backend from reloaded config while preserving loaded local weights."""
+        import judge_jev
+        old = getattr(self, "judge", None)
+        existing_local = None
+        if isinstance(old, judge.FallbackJudge):
+            existing_local = old.local
+        elif isinstance(old, judge.Judge):
+            existing_local = old
+        if judge_jev.jev_configured():
+            new_judge = judge.FallbackJudge()
+            if existing_local is not None:
+                new_judge.local = existing_local
+            return new_judge, False
+        new_judge = existing_local if existing_local is not None else judge.Judge()
+        need_warm = (
+            not getattr(new_judge, "_loaded", False)
+            and userconfig.get("JUDGE_BACKEND").strip().lower() != "cloud"
+            and judge.download_block_reason() is None
+        )
+        return new_judge, need_warm
+
+    @objc.python_method
+    def reload_config(self, reason: str = "manual") -> dict:
+        """Reload env files and rebuild runtime model/tone/context state without restarting."""
+        lock = getattr(self, "_reload_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._reload_lock = lock
+        with lock:
+            old_per_tone = styles.PER_TONE
+            userconfig.reload()
+            self._config_stamp = userconfig.config_stamp()
+            generate.reset_runtime_caches()
+            self.generator = Generator()
+            new_judge, need_warm = self._rebuild_judge()
+            self.judge = new_judge
+            styles.reload()
+            per_tone_changed = styles.PER_TONE != old_per_tone
+
+            ctx_lock = getattr(self, "_context_lock", None)
+            if ctx_lock is not None:
+                ctx_lock.acquire()
+            try:
+                new_history = userconfig.get("JEV_HISTORY") == "1"
+                try:
+                    new_limit = chat_context.message_limit(
+                        userconfig.get("JEV_CONTEXT_MESSAGES") or "20")
+                except ValueError:
+                    new_limit = getattr(self, "context_limit", 20)
+                if (getattr(self, "history_enabled", False),
+                        getattr(self, "context_limit", 20)) != (new_history, new_limit):
+                    self.history_enabled, self.context_limit = new_history, new_limit
+                    if hasattr(self, "_context_changed"):
+                        self._context_changed()
+                title = (getattr(self, "_chat_title", "")
+                         or ((getattr(self, "_last_full", None) or {}).get("chat_title") or ""))
+                target_tones = (self._tones_for_chat(title)
+                                if hasattr(self, "_tones_for_chat") else styles.default_slots())
+                self.slot_tones = list(target_tones)
+                self._reply_epoch = getattr(self, "_reply_epoch", 0) + 1
+                self._gen_epoch = getattr(self, "_gen_epoch", 0) + 1
+                if hasattr(self, "_clear_prework"):
+                    self._clear_prework()
+            finally:
+                if ctx_lock is not None:
+                    ctx_lock.release()
+
+            base, key, model, src, api = load_credentials()
+            extra = generate._extra_params(base, model, src, api)
+            thinking_on = generate.is_thinking_enabled(extra)
+            max_toks = generate.request_max_tokens(extra, model=model)
+            judge_desc = (f"TypeSafe Jev ({userconfig.get('TYPESAFE_MODEL') or 'jev-latest'})"
+                          if userconfig.get("TYPESAFE_API_KEY", "JEV_API_KEY")
+                          else "本地 decider-2b")
+            gen_desc = (f"{base} / {model}"
+                        + (f"（思考开 max_tokens={max_toks}）" if thinking_on else "")
+                        if key else "未配置")
+            reason_label = {
+                "manual": "手动刷新",
+                "auto": "后台自动检测",
+                "settings": "设置保存",
+            }.get(reason, reason)
+            _log(f"配置已刷新（{reason_label}） · 判断层 {judge_desc} · 生成层 {gen_desc}")
+            if styles.REJECTED_TONES:
+                _log("自定义话术未加载 · " + "；".join(styles.REJECTED_TONES))
+
+            short_model = model if key else "未配置生成模型"
+            if key and thinking_on:
+                short_model = f"{model}（思考开）"
+            return {
+                "reason": reason,
+                "reason_label": reason_label,
+                "model": short_model,
+                "tones": list(target_tones),
+                "per_tone_changed": per_tone_changed,
+                "need_warm": need_warm,
+            }
+
+    @objc.python_method
+    def _start_config_reload(self, reason: str = "manual", on_done=None):
+        """Run reload_config() off the main thread and apply UI updates back on the main thread."""
+        if getattr(self, "_reloading_config", False):
+            self._reload_pending_reason = (reason, on_done)
+            return
+        self._reloading_config = True
+
+        def work():
+            error = None
+            summary = None
+            try:
+                summary = self.reload_config(reason=reason)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                _log(f"后台刷新配置失败 {error}")
+            self._push("applyConfigReloaded:", (summary, error, on_done))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def applyConfigReloaded_(self, payload):
+        summary, error, on_done = payload
+        self._reloading_config = False
+        if error:
+            self._render("status", "刷新配置失败 · 请检查 env 文件格式", PALETTE["red"])
+        elif summary is not None:
+            if summary.get("per_tone_changed"):
+                self._sync_candidate_rows()
+            self.applySlotTones_(summary["tones"])
+            self.configure_enabled_apps()
+            if not getattr(self, "_paused", False):
+                self._render("status", f"配置已刷新 · {summary['model']}", PALETTE["green"])
+            ctrl = getattr(self, "settings_controller", None)
+            if ctrl is not None and hasattr(ctrl, "on_runtime_config_reloaded"):
+                ctrl.on_runtime_config_reloaded(summary)
+            if summary.get("need_warm"):
+                threading.Thread(target=self._warm, daemon=True).start()
+        if on_done is not None:
+            on_done(summary, error)
+        pending = getattr(self, "_reload_pending_reason", None)
+        if pending is not None:
+            self._reload_pending_reason = None
+            next_reason, next_done = pending
+            self._start_config_reload(reason=next_reason, on_done=next_done)
+
     # --------------------------------------------------------------- warm-up
     @objc.python_method
     def configure_enabled_apps(self):
@@ -3051,6 +3265,8 @@ class HudController(NSObject):
             # The session still honours the pick; a failed write just means the dialog
             # asks again next launch.
             _log(f"首次引导写入 env 失败 {type(e).__name__}")
+        else:
+            self._config_stamp = userconfig.config_stamp()
 
 
 def warn_if_no_generation_key() -> None:
