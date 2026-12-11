@@ -79,7 +79,7 @@
 
 **仅支持 Apple Silicon（M 系列）Mac**，macOS 13+。不支持 Intel Mac，也不要通过 Rosetta 运行（本地判断模型依赖的 torch 没有 Intel 版本，#19）；启动时会检测并以中文提示原因。
 
-**安装本项目**：下载[本仓库最新发布的安装包](https://github.com/arukas/jev-reply-assist-mac/releases/latest/download/javi-macos-latest.zip)，解压后把 `Javi.app` 拖进「应用程序」，**第一次右键 → 打开**（没做公证，双击会被 Gatekeeper 拦）。
+**安装本项目**：下载[本仓库最新发布的安装包](https://github.com/arukas/Javi/releases/latest/download/javi-macos-latest.zip)，解压后把 `Javi.app` 拖进「应用程序」，**第一次右键 → 打开**（没做公证，双击会被 Gatekeeper 拦）。
 
 ![「已损坏，无法打开」的报错弹窗](docs/troubleshoot-damaged.png)
 
