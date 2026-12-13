@@ -29,11 +29,14 @@ def hud_harness():
     names = {'_work_inner', '_set_foreground_state', '_push', '_reply_task', '_reply_current', '_push_reply',
              'applyReplyUpdate_', 'applyWaiting_', '_context_text', '_stream_hook',
              '_reset_reply_target', '_clear_prework', '_take_pregen', '_gen_with_pregen', '_finish_generate', '_enqueue_prework',
+             '_invalidate_reply', '_retire_capture', '_reset_read_failures', '_conversation_store',
+             '_set_chat_tones', '_clear_pregen', '_pregen_current', '_judge_message', '_generation_error',
              '_prejudge_loop', '_pregen_loop', '_analyze', '_run_generation', 'reload_conversations',
              '_context_changed', 'save_background', 'configure_context', 'clear_history',
              '_regen_work', '_regenerate_work', 'regenerateReply_', '_rank_payload', '_payload_from_gen',
              'fillCandidate_', '_warm', '_warm_apps', 'configure_enabled_apps',
-             'toggleAlwaysOnTop_', 'tick_',
+             'toggleAlwaysOnTop_', 'togglePause_', 'tick_',
+             'applyStreamLine_', 'applyJudgment_', 'applyPending_',
              '_chat_is_ignored', 'applyChatState_',
              '_tones_for_chat', 'configure_tones', 'reset_chat_tones', 'applySlotTones_', 'toneChanged_'}
     methods = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -69,14 +72,24 @@ def hud_harness():
              'screen_capture_ok': Mock(return_value=True), 'request_screen_capture': Mock(),
              'read_conversation': read_conv,
              'find_wechat_window': Mock(return_value=None),
-             'PALETTE': {'muted': None, 'red': 'RED', 'green': 'GREEN', 'amber': None}}
+             'PALETTE': {'text': 'TEXT', 'muted': None, 'red': 'RED', 'green': 'GREEN', 'amber': None}}
     timing = set('SLOW_TICK BURST_TICK FAST_TICK BURST_READS READ_FAILURE_HIDE_S EMPTY_FRAME_REUSE_S '
                  'SETTLE_S STABLE_READS EARLY_SETTLE_S MIN_GAP_S'.split())
     constants = [n for n in tree.body if isinstance(n, ast.Assign)
                  and isinstance(n.targets[0], ast.Name) and n.targets[0].id in timing]
     module = ast.fix_missing_locations(ast.Module(body=[*constants, klass], type_ignores=[]))
     exec(compile(module, str(ROOT / 'src/hud.py'), 'exec'), scope)
-    return scope['Harness'], scope
+    class OfflineHarness(scope['Harness']):
+        # Fixtures supply their own context lock after construction.
+        _pregen_lines = ()
+
+        @property
+        def _pregen_ready(self):
+            if not hasattr(self, '_condition'):
+                self._condition = threading.Condition(self._context_lock)
+            return self._condition
+
+    return OfflineHarness, scope
 
 
 Harness, HUD = hud_harness()

@@ -45,6 +45,31 @@ from pathlib import Path
 PROJECT_ENV = Path(__file__).resolve().parent.parent / ".env"
 
 
+def replace_private_file(path: Path, write, check) -> os.stat_result:
+    """Stage at 0600 and serialize the final snapshot check and replace across instances."""
+    import fcntl
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            write(out)
+            out.flush()
+            os.fsync(out.fileno())
+            # Replacing the data file changes its inode. The parent remains stable.
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                check()
+                os.replace(name, path)
+                return os.fstat(out.fileno())
+            finally:
+                os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def config_dirs() -> list[Path]:
     """Candidate config homes, most specific first.
 
@@ -102,13 +127,16 @@ def parse_env_file(path: Path) -> dict[str, str]:
     to skip the unquoting step, which turned `KEY=""` into the two characters `""`
     (truthy!) and left literal quotes inside real keys.
     """
-    out: dict[str, str] = {}
     try:
-        lines = path.read_text().splitlines()
+        return parse_env(path.read_text())
     except OSError:
-        return out
+        return {}
 
-    for line in lines:
+
+def parse_env(text: str) -> dict[str, str]:
+    """Parse exactly one snapshot, including unsaved edits in the settings window."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue

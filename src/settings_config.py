@@ -3,20 +3,18 @@ from __future__ import annotations
 
 import http.client
 import json
-import os
 from pathlib import Path
 import re
 import shlex
 import socket
 import ssl
-import tempfile
 import urllib.error
 import urllib.parse
 
 import userconfig
 from chat_context import message_limit
 from generate import (
-    _endpoint, base_is_verbatim_action, build_request_body, http_post_json,
+    _endpoint, base_is_verbatim_action, build_request_body, http_post_json, validate_endpoint,
     jev_request_url, parse_extra_body, Generator, ThinkingOnlyError,
 )
 import styles
@@ -40,8 +38,6 @@ def read_document(path: Path) -> str:
 
 def write_settings(path: Path, original: str, changes: dict[str, str]) -> str:
     """Change only edited assignments, preserve other lines, replace atomically at 0600."""
-    if read_document(path) != original:
-        raise ValueError("配置文件已被其他程序修改，请关闭设置窗口后重新打开。")
     # JUDGE_BACKEND is the first-run dialog's choice (judge.download_block_reason);
     # the settings window's offline-model section writes it through the same guarded path.
     allowed = {f"{p}_{f}" for p in PREFIXES for f in FIELDS} | {
@@ -92,15 +88,12 @@ def write_settings(path: Path, original: str, changes: dict[str, str]) -> str:
         if text and not text.endswith("\n"):
             text += "\n"
         text += "".join(f"export {k}={shlex.quote(v)}\n" for k, v in remaining.items())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(prefix=".env-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as out:
-            out.write(text)
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+
+    def check():
+        if read_document(path) != original:
+            raise ValueError("配置文件已被其他程序修改，请关闭设置窗口后重新打开。")
+
+    userconfig.replace_private_file(path, lambda out: out.write(text), check)
     return text
 
 
@@ -109,14 +102,6 @@ def validate_extra_body(raw: str) -> str:
     if text:
         parse_extra_body(text)
     return text
-
-
-def validate_endpoint(base: str) -> str:
-    base = base.strip().rstrip("/")
-    p = urllib.parse.urlsplit(base)
-    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password or p.query or p.fragment:
-        raise ValueError("服务地址需为 http(s) 地址，不包含用户名、密码、查询参数或片段。")
-    return base
 
 
 def list_models(prefix: str, base: str, key: str) -> list[str]:

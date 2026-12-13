@@ -118,26 +118,11 @@ class CalibrationController(NSObject):
                   min(660,screen.height-300)/self.win.h)
         cw,ch=self.win.w*scale,self.win.h*scale
         width=max(760,cw+48); height=ch+244
-        self.window=A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0,0,width,height),A.NSWindowStyleMaskTitled|A.NSWindowStyleMaskClosable,
-            A.NSBackingStoreBuffered,False)
-        self.window.setReleasedWhenClosed_(False); self.window.setDelegate_(self)
         title = '校准区域'
-        self.window.setTitle_(title+' · 确认后立即生效')
-        self.window.setLevel_(A.NSFloatingWindowLevel+1)
-        self.window.setAppearance_(A.NSAppearance.appearanceNamed_(A.NSAppearanceNameAqua))
-        self.window.setOpaque_(False)
-        self.window.setBackgroundColor_(A.NSColor.clearColor())
-        self.window.setHasShadow_(True)
-        view=A.NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0,0,width,height))
-        view.setMaterial_(A.NSVisualEffectMaterialSidebar)
-        view.setBlendingMode_(A.NSVisualEffectBlendingModeBehindWindow)
-        view.setState_(A.NSVisualEffectStateActive)
-        view.setWantsLayer_(True)
-        reduced=A.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
-        surface=ui_style.SOLID_PALETTE if reduced else palette
-        view.layer().setBackgroundColor_(surface['bg'].CGColor())
-        self.window.setContentView_(view)
+        reduced = A.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+        surface = ui_style.SOLID_PALETTE if reduced else palette
+        self.window, view = ui_style.make_floating_window(
+            self, title + ' · 确认后立即生效', width, height, palette=surface)
         view.addSubview_(ui_style.make_label(title,24,height-52,width-48,30,22,bold=True))
         self.selector=A.NSSegmentedControl.alloc().initWithFrame_(NSMakeRect(24,height-86,330,26))
         self.selector.setSegmentCount_(2)

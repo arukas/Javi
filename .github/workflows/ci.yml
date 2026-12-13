@@ -32,7 +32,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      # 纯文档改动（docs/、根目录 *.md、LICENSE、.gitignore）跳过测试但照常报绿——
+      - name: 检查回归索引、文档和输入边界
+        run: python3 -B ci/check_rules.py
+
+      # 纯文档改动（docs/、根目录 *.md、LICENSE、.gitignore）跳过后续测试——
       # required check 永远有结果且是 success（不是 skipped），分支保护和合并队列都
       # 不会因为「check 没出现/没过」卡死。不能用触发器级 paths 过滤：那会让
       # required check 根本不产生。
@@ -48,7 +51,7 @@ jobs:
           FILES="$(git diff --name-only "origin/master...HEAD")"
           echo "改动文件："; echo "${FILES:-（空，默认全量跑）}"
           if [ -n "$FILES" ] && ! echo "$FILES" | grep -qvE '^(docs/|[^/]+\.(md|rst|txt)$|LICENSE|\.gitignore$)'; then
-            echo "纯文档改动 → 跳过测试，直接报绿"
+            echo "纯文档改动 → 只跑静态检查"
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           else
             echo "docs_only=false" >> "$GITHUB_OUTPUT"

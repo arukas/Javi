@@ -45,6 +45,31 @@ RADIUS_FIELD = 8
 RADIUS_CARD = 12
 
 
+def make_floating_window(delegate, title, width, height, *, palette=PALETTE):
+    """Settings and calibration sit above the floating HUD and OCR overlay."""
+    frame = NSMakeRect(0, 0, width, height)
+    window = A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        frame, A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable,
+        A.NSBackingStoreBuffered, False)
+    window.setAppearance_(A.NSAppearance.appearanceNamed_(A.NSAppearanceNameAqua))
+    window.setTitle_(title)
+    window.setOpaque_(False)
+    window.setBackgroundColor_(A.NSColor.clearColor())
+    window.setHasShadow_(True)
+    window.setLevel_(A.NSFloatingWindowLevel + 1)
+    window.setReleasedWhenClosed_(False)
+    window.setDelegate_(delegate)
+    view = A.NSVisualEffectView.alloc().initWithFrame_(frame)
+    view.setMaterial_(getattr(A, "NSVisualEffectMaterialSidebar",
+                              getattr(A, "NSVisualEffectMaterialLight", 1)))
+    view.setBlendingMode_(A.NSVisualEffectBlendingModeBehindWindow)
+    view.setState_(A.NSVisualEffectStateActive)
+    view.setWantsLayer_(True)
+    view.layer().setBackgroundColor_(palette["bg"].CGColor())
+    window.setContentView_(view)
+    return window, view
+
+
 def make_surface(radius: float, color: A.NSColor,
                  border: A.NSColor | None = None) -> A.NSView:
     """Create a layer-backed visual surface without application state or behavior."""

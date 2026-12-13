@@ -164,6 +164,10 @@ if [ "$PUBLISH" = 1 ]; then
             git -C "$ROOT" log -n 20 --pretty='- %s'
         fi
     } > "$NOTES"
+    # Use the reviewed release copy when the tag has its own notes.
+    if [[ -s "$ROOT/docs/release-notes-$TAG.md" ]]; then
+        NOTES="$ROOT/docs/release-notes-$TAG.md"
+    fi
     RELEASE_ARGS=("$TAG" "$ZIP" "$STABLE" "$OUT/SHA256SUMS" --title "Javi $TAG" --notes-file "$NOTES" --latest)
     # pin the tag: without --target gh tags the default branch tip, which may have moved
     # since the zip was built

@@ -73,15 +73,19 @@ def component(mask, sx, sy, limit):
     return (left, top, right, bottom, area) if area else None
 
 
-def extract(image, blocks, rect, max_messages=12):
-    if not blocks or max_messages <= 0:
-        return []
+def _crop(image, rect):
     rgb = pixels(image)
     H, W = rgb.shape[:2]
     rx, ry, rw, rh = rect
     x0, y0 = round(rx*W), round(ry*H)
     x1, y1 = round((rx+rw)*W), round((ry+rh)*H)
-    crop_full = rgb[y0:y1, x0:x1]
+    return rgb[y0:y1, x0:x1], H, W, x0, y0
+
+
+def extract(image, blocks, rect, max_messages=12):
+    if not blocks or max_messages <= 0:
+        return []
+    crop_full, H, W, x0, y0 = _crop(image, rect)
     h_full, w_full = crop_full.shape[:2]
     if not h_full or not w_full:
         return []
@@ -334,11 +338,8 @@ def recover_numeric_bubbles(image, blocks, rect):
     convert lookalike letters to numbers; retain only explicit digits at Vision confidence >= 0.5.
     """
     from perception import ocr_image
-    rgb = pixels(image)
-    H, W = rgb.shape[:2]
-    rx, ry, rw, rh = rect
-    x0, y0 = round(rx*W), round(ry*H)
-    crop = rgb[y0:round((ry+rh)*H), x0:round((rx+rw)*W)].astype(np.int16)
+    rgb, H, W, x0, y0 = _crop(image, rect)
+    crop = rgb.astype(np.int16)
     h, w = crop.shape[:2]
     if not h or not w:
         return blocks

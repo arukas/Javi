@@ -3,7 +3,6 @@
 
 规则依据（改规则前先对照原文，勿凭记忆）：
 - .github/ISSUE_TEMPLATE/bug_report.md / feature_request.md —— 标题前缀与正文小节
-- CONTRIBUTING.md「Issue 标签约定」—— 类型标签必打且恰好一个、area/* 可多打、宁可晚打不要错打
 
 设计约束：
 - stdlib-only，GitHub 读写全走 gh 子进程（runner 预装、鉴权与分页现成），零第三方依赖
@@ -31,7 +30,7 @@ import tempfile
 from dataclasses import dataclass, field
 
 # ---------------------------------------------------------------------------
-# 规则常量（与模板、CONTRIBUTING.md 对齐）
+# 规则常量（与模板对齐）
 # ---------------------------------------------------------------------------
 
 MARKER = "<!-- jev-issue-triage -->"
@@ -56,7 +55,7 @@ SECTION_PLACEHOLDER = {
     "bug": {
         "现象": "<!-- 由机器人按模板补齐：一句话——做了什么操作、期望发生什么、实际发生什么 -->",
         "复现步骤": "<!-- 由机器人按模板补齐：1. … 2. … -->",
-        "日志": "<!-- 由机器人按模板补齐：`tail -40 ~/Library/Logs/jev-jarvis.log` 的输出（不含消息正文，可放心贴） -->",
+        "日志": "<!-- 由机器人按模板补齐：`tail -40 ~/Library/Logs/javi.log` 中相关的耗时和错误类型，删去个人信息和服务地址 -->",
         "环境": "<!-- 由机器人按模板补齐：macOS 版本 / 启动方式 / 判断层与生成层（不确定写「默认」） -->",
     },
     "enhancement": {
@@ -66,8 +65,8 @@ SECTION_PLACEHOLDER = {
 }
 
 # 类型分类关键词（标题前缀识别不到时的兜底）。命中即计分：标题 2 分、正文 1 分，
-# 每个关键词只计一次。得分要求「最高且比第二名高 ≥2 分」才下结论，否则宁可不打
-# （CONTRIBUTING：宁可晚打不要错打）。匹配统一走 _norm：小写 + 下划线转空格。
+# 每个关键词只计一次。得分要求「最高且比第二名高 ≥2 分」才下结论，否则宁可不打。
+# 匹配统一走 _norm：小写 + 下划线转空格。
 TYPE_KEYWORDS = {
     "bug": (
         "报错", "错误", "失败", "崩溃", "闪退", "卡死", "卡住", "无法", "打不开",
@@ -82,7 +81,7 @@ TYPE_KEYWORDS = {
     "documentation": ("文档", "readme", "faq", "说明", "未披露", "隐私政策", "贡献"),
 }
 
-# area/* 分类关键词（来源见 CONTRIBUTING「Issue 标签约定」的八个模块口径）。
+# area/* 分类关键词。
 # 打分：标题每个命中关键词 2 分、正文 1 分（可叠加）。门槛刻意偏严（宁可晚打）：
 # 标题命中过 → 总分 ≥2 即收；纯正文命中 → 需 ≥3（FAQ/公告类横切正文遍地都是
 # 模块词，实测真实 #45/#63/#64 会命中一堆 area）。按得分排序，最多取 3 个。
@@ -319,7 +318,7 @@ def render_comment(plan: TriagePlan) -> str:
         lines.append("- 正文按模板补齐缺失小节（只追加小节标题与占位提示，未改动原内容）")
     if plan.help_text:
         lines.append(f"- ⚠️ {plan.help_text}")
-    lines += ["", "规则见 `CONTRIBUTING.md`「Issue 标签约定」，机器人逻辑见 `ci/issue_triage.py`；"
+    lines += ["", "分类规则见 `ci/issue_triage.py`，"
                   "有误请直接改回，issue 编辑历史可回溯。"]
     return "\n".join(lines)
 

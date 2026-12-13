@@ -396,10 +396,8 @@ def _norm(s: str) -> str:
 
 
 def _landed(before: str, after: str, text: str) -> bool:
-    """读回校验：内容真的变了（after != before）且归一化后以新文本结尾。
-
-    只查子串会把「草稿已包含回复」误判成已填入。"""
-    return after != before and _norm(after).endswith(_norm(text))
+    """保留编辑器的空白和全角兼容处理，同时验证原草稿仍在。"""
+    return bool(_norm(text)) and _norm(after) == _norm(before + text)
 
 
 def fill_text(text: str, target=None, ax=None) -> tuple[bool, str]:
@@ -431,11 +429,15 @@ def fill_text(text: str, target=None, ax=None) -> tuple[bool, str]:
         if fill._duplicate_blocked(text, current, _LAST_FILL, time.monotonic()):
             return False, fill.REASON_DUPLICATE
         base = current if current.strip() else ""     # 空编辑器读出 "\n"，不能当前缀
-        if fill._ax_set_value(editor, base + text):
-            landed = ax.value(editor)
-            if _landed(current, landed, text):
-                _LAST_FILL = (text, landed, time.monotonic())
-                return True, "已填入"
+        accepted = fill._ax_set_value(editor, base + text)
+        landed = ax.value_or_none(editor)
+        if landed is None:
+            return False, REASON_UNREADABLE
+        if accepted and _landed(current, landed, text):
+            _LAST_FILL = (text, landed, time.monotonic())
+            return True, "已填入"
+        if landed != current:
+            return False, fill.REASON_NOT_VERIFIED
         try:
             ok, reason = _type_text(text, editor, app, ax)
         except Exception:
@@ -472,7 +474,7 @@ def _utf16_chunks(text: str, size: int = 20) -> list[str]:
 
 def _type_text(text: str, editor, app, ax) -> tuple[bool, str]:
     """键盘事件后备：AX 置焦编辑器、激活目标应用、按 20 个 UTF-16 单元一段发 Unicode 键入事件，
-    每段发出前复查前台与编辑器焦点，最后读回校验（变化 + 结尾）。
+    每段发出前复查前台与编辑器焦点，最后读回校验全文。
     已有草稿时停止（不覆盖、不追加），永远不按回车。"""
     before = ax.value_or_none(editor)
     if before is None:

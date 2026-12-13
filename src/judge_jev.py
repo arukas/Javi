@@ -31,7 +31,7 @@ import time
 import urllib.error
 
 import userconfig
-from generate import jev_request_url, http_post_json
+from generate import jev_request_url, http_post_json, endpoint_origin
 from judge import ACTION_MAP, INTENTS, RISK_LEVELS
 
 DEFAULT_BASE = "https://api.typesafe.ai"
@@ -148,7 +148,7 @@ if __name__ == "__main__":
 
     if not jev_configured():
         print("❌ 未配置 TypeSafe key。设置 TYPESAFE_API_KEY 后重试。")
-        print(f"   端点: {userconfig.get('TYPESAFE_BASE_URL') or DEFAULT_BASE}")
+        print(f"   端点: {endpoint_origin(userconfig.get('TYPESAFE_BASE_URL') or DEFAULT_BASE)}")
         print(f"   模型: {userconfig.get('TYPESAFE_MODEL') or DEFAULT_MODEL}")
         raise SystemExit(1)
 
@@ -158,7 +158,7 @@ if __name__ == "__main__":
     try:
         out = j.judge(msg)
     except urllib.error.HTTPError as e:
-        print(f"❌ HTTP {e.code} @ {j._last_url}\n   {e.read()[:300].decode(errors='replace')}")
+        print(f"❌ HTTP {e.code} @ {endpoint_origin(j.base)}")
         raise SystemExit(1)
     print(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"耗时 {time.perf_counter() - t0:.2f}s")

@@ -24,8 +24,11 @@ check "启动器是原生 Mach-O" test "$(file -b "$launcher" | cut -d ' ' -f 1)
 check "启动器仅含 arm64 切片" test "$(lipo -archs "$launcher")" = arm64
 check "Info.plist 声明仅 arm64" test "$(plutil -extract LSArchitecturePriority.0 raw "$plist")" = arm64
 check "bootstrap 可执行" test -x "$bootstrap"
-for name in src/hud.py uv.lock packaging/bootstrap_uv.sh .python-version LICENSE NOTICE PRIVACY.md; do
-    check "包内文件 $name" test -f "$app/$name"
+nonempty_file() {
+    [[ -f "$1" && -s "$1" ]]
+}
+for name in src/hud.py pyproject.toml uv.lock packaging/bootstrap_uv.sh .python-version LICENSE NOTICE PRIVACY.md; do
+    check "包内文件 $name" nonempty_file "$app/$name"
 done
 check "包内 Python 版本" test "$(cat "$app/.python-version")" = "$pin"
 check "启动器固定 Python 版本" grep -Fq -- "$pin" "$bootstrap"

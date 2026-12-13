@@ -11,6 +11,7 @@ Validated facts this module is built on (probed 2026-09-21 on the target app, 4.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import tempfile
@@ -140,16 +141,13 @@ def frontmost_app_is_wechat() -> bool | None:
     as if browser text were analysed. Keep foreground ownership separate from window
     discovery so returning to the chat app can force a fresh capture instead of reusing cache.
     """
-    try:
-        import AppKit
-        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
-            return None
-        bundle = app.bundleIdentifier() or ""
-        name = app.localizedName() or ""
-        return bundle == "com.tencent.xinWeChat" or name in WECHAT_APP_NAMES
-    except Exception:
+    # Query identity independently of the user's enabled-app filter.
+    from apps import registry
+    identity = registry._frontmost()
+    if identity is None:
         return None
+    bundle, name = identity
+    return bundle == "com.tencent.xinWeChat" or name in WECHAT_APP_NAMES
 
 
 def _ax_focused_frame(pid: int) -> tuple[float, float, float, float] | None:
@@ -735,6 +733,28 @@ def looks_like_sender_name(msg: Message, following: Message | None) -> bool:
 # ---------------------------------------------------------------------- public API
 
 
+def _unchanged(window, layout, fingerprint, start, path, input_rect=None):
+    total = (time.perf_counter() - start) * 1000
+    return {"ok": True, "unchanged": True, "messages": [], "fingerprint": fingerprint,
+            "chat_title": "", "window": window, "n_blocks": 0,
+            "layout": layout, "input_rect": input_rect,
+            "timing_ms": {"capture": total, "ocr": 0.0, "total": total, "capture_path": path}}
+
+
+def _capture_digest(path):
+    # Include the title and every pixel. A metadata change costs one extra OCR pass.
+    try:
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').digest()
+    except OSError:
+        return None
+
+
+def _calibrated_layout(window, calibration, max_messages):
+    return (window['wid'], window['w'], window['h'], calibration.serialize(),
+            max_messages, window.get('title'))
+
+
 def read_calibrated(image, calibration, window, max_messages=12, capture_ms=0.0):
     """Explicit selected region. Never infer a fill target from a message selection.
 
@@ -762,7 +782,7 @@ def read_calibrated(image, calibration, window, max_messages=12, capture_ms=0.0)
     elapsed = (t_end-t0)*1000
     return {"ok": True, "unchanged": False, "window": window, "messages": msgs,
             "chat_title": title, "n_blocks": len(blocks), "fingerprint": None,
-            "layout": (window['wid'],window['w'],window['h'],calibration.serialize()),
+            "layout": _calibrated_layout(window, calibration, max_messages),
             "input_rect": None, "manual_calibration": True,
             "timing_ms": {"capture":capture_ms, "ocr":(t_ocr-t0)*1000,
                           "recover":(t_recover-t_ocr)*1000,
@@ -798,16 +818,25 @@ def read_conversation(max_messages: int = 12, previous_wid: int | None = None,
     with tempfile.TemporaryDirectory() as td:
         png = Path(td) / "chat.png"
         if capture_window(win.wid, png):
+            if calibration is not None:
+                if not calibration.matches(win):
+                    return {"ok": True, "unchanged": False, "messages": [], "window": window,
+                            "calibration_error": "窗口尺寸已改变，请重新校准消息区域。"}
+                fingerprint = _capture_digest(png)
+                layout = _calibrated_layout(window, calibration, max_messages)
+                if (fingerprint is not None and layout == prev_layout
+                        and fingerprint == prev_fingerprint):
+                    return _unchanged(window, layout, fingerprint, t0, 'manual')
             image = _load_png_image(png)
     if calibration is not None:
         if image is None:
             return {"ok": False, "error": "capture failed", "messages": []}
-        if not calibration.matches(win):
-            return {"ok": True, "unchanged": False, "messages": [], "window": window,
-                    "calibration_error": "窗口尺寸已改变，请重新校准消息区域。"}
         capture_ms = (time.perf_counter() - t0) * 1000
-        return read_calibrated(image, calibration, window, max_messages,
-                               capture_ms=capture_ms)
+        result = read_calibrated(image, calibration, window, max_messages, capture_ms=capture_ms)
+        # Transient misses must get another chance even when the next PNG is identical.
+        if result.get('messages') and result.get('chat_title'):
+            result['fingerprint'] = fingerprint
+        return result
     from input_region import input_outline
     try:
         outline = input_outline(image) if image is not None else None
@@ -835,13 +864,7 @@ def read_conversation(max_messages: int = 12, previous_wid: int | None = None,
                     outline[2]*win.w, outline[3]*win.h) if outline else None)
     fingerprint = _fingerprint(image, input_top, chat_left) if image is not None and outline else None
     if layout == prev_layout and _same_frame(fingerprint, prev_fingerprint):
-        total = (time.perf_counter() - t0) * 1000
-        timing = {"capture": total, "ocr": 0.0, "total": total,
-                  "capture_path": capture_path}
-        return {"ok": True, "unchanged": True, "messages": [], "fingerprint": fingerprint,
-                "chat_title": "", "window": window, "n_blocks": 0,
-                "layout": layout, "input_rect": visual_rect,
-                "timing_ms": timing}
+        return _unchanged(window, layout, fingerprint, t0, capture_path, visual_rect)
 
     t_cap = time.perf_counter()
     if image is None:

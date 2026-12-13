@@ -183,12 +183,12 @@ class Conversations:
         self.path = path or _default_conversations_path()
         self.reload()
 
-    def _file_stamp(self, fd=None):
-        import os
-        try:
-            stat = self.path.stat() if fd is None else os.fstat(fd)
-        except FileNotFoundError:
-            return None
+    def _file_stamp(self, stat=None):
+        if stat is None:
+            try:
+                stat = self.path.stat()
+            except FileNotFoundError:
+                return None
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
     def reload(self):
@@ -231,33 +231,18 @@ class Conversations:
         return changed
 
     def _save(self, data):
-        import fcntl
         import json
-        import os
-        import tempfile
+        from userconfig import replace_private_file
         if self.error:
             raise ValueError(self.error)
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, name = tempfile.mkstemp(prefix='.conversations-', dir=self.path.parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                json.dump(data, out, ensure_ascii=False)
-                out.flush()
-                os.fsync(out.fileno())
-                # Lock the directory: replacing the JSON changes its inode.
-                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    fcntl.flock(directory, fcntl.LOCK_EX)
-                    if self._file_stamp() != self._stamp:
-                        self.reload()
-                        raise OSError('会话文件已在外部修改，请重试')
-                    os.replace(name, self.path)
-                    self._stamp = self._file_stamp(out.fileno())
-                finally:
-                    os.close(directory)
-        finally:
-            if os.path.exists(name):
-                os.unlink(name)
+
+        def check():
+            if self._file_stamp() != self._stamp:
+                self.reload()
+                raise OSError('会话文件已在外部修改，请重试')
+
+        stat = replace_private_file(self.path, lambda out: json.dump(data, out, ensure_ascii=False), check)
+        self._stamp = self._file_stamp(stat)
         self.data = data
         self._title_match = None
 

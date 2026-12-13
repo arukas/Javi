@@ -33,6 +33,7 @@ import urllib.parse
 import urllib.request
 
 from pathlib import Path
+from typing import NamedTuple
 
 import builtin
 import userconfig
@@ -73,7 +74,11 @@ class _KeepAlivePool:
         with self._lock:
             idle = self._idle.get(key)
             if idle:
-                return key, idle.pop()
+                conn = idle.pop()
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                return key, conn
         cls = (http.client.HTTPSConnection if scheme == "https"
                else http.client.HTTPConnection)
         return key, cls(host, port, timeout=timeout)
@@ -97,33 +102,45 @@ class _KeepAlivePool:
             except Exception:
                 pass
 
-    def post_json(self, url: str, headers: dict, body: dict, timeout: float) -> dict:
-        p = urllib.parse.urlparse(url)
-        scheme = p.scheme or "https"
-        port = p.port or (443 if scheme == "https" else 80)
-        path = p.path + (("?" + p.query) if p.query else "")
-        payload = json.dumps(body).encode()
-        last_exc: Exception | None = None
-        for _attempt in range(2):
-            key, conn = self._checkout(scheme, p.hostname, port, timeout)
+    def post_json(self, url: str, headers: dict, body: dict, timeout: float, *, on_stream=None) -> dict:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme not in ("https", "http") or not p.hostname:
+            raise ValueError("invalid service URL")
+        port = p.port or (443 if p.scheme == "https" else 80)
+        path = (p.path or "/") + (("?" + p.query) if p.query else "")
+        payload = json.dumps(body, ensure_ascii=False).encode()
+        for attempt in range(2):
+            key, conn = self._checkout(p.scheme, p.hostname, port, timeout)
             try:
                 conn.request("POST", path, body=payload, headers=headers)
                 resp = conn.getresponse()
-                data = resp.read()
-            except (http.client.HTTPException, OSError) as e:
+                streaming = (on_stream is not None and resp.status < 300
+                             and "event-stream" in resp.getheader("content-type", "").lower())
+                if not streaming:
+                    data = resp.read()
+            except (http.client.HTTPException, OSError):
                 conn.close()
-                last_exc = e
+                if attempt:
+                    raise
                 continue
-            if resp.will_close:
-                conn.close()
-            else:
-                self._checkin(key, conn)
-            if resp.status >= 300:
-                raise urllib.error.HTTPError(
-                    url, resp.status, resp.reason, resp.headers, io.BytesIO(data))
-            return json.loads(data)
-        assert last_exc is not None
-        raise last_exc
+            # Never replay a partially delivered stream or return an unread socket to the pool.
+            try:
+                if streaming:
+                    result = on_stream(resp)
+                    # [DONE] can leave the final blank separator unread. Only drain
+                    # a bounded, declared tail, never wait for a live stream to close.
+                    if resp.length is not None and 0 < resp.length <= 4:
+                        resp.read()
+                    return result
+                if resp.status >= 300:
+                    raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(data))
+                return json.loads(data)
+            finally:
+                if resp.will_close or not resp.isclosed():
+                    resp.close()
+                    conn.close()
+                else:
+                    self._checkin(key, conn)
 
 
 _POOL = _KeepAlivePool()
@@ -207,6 +224,28 @@ def _strip_quotes(s: str) -> str:
 _VERSION_SEG = re.compile(r"v\d+[a-z]*")
 
 
+def validate_endpoint(base: str) -> str:
+    """Use the same URL grammar for direct env configuration and settings probes."""
+    base = base.strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        if (parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0
+                and parsed.username is None and not any(c in base for c in "?#\\")
+                and not any(c.isspace() or ord(c) < 32 for c in base)):
+            return base
+    except ValueError:
+        pass
+    raise ValueError("服务地址需为有效的 http(s) 地址，不包含用户名、密码、查询参数或片段。")
+
+
+def endpoint_origin(base: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(validate_endpoint(base))
+    except ValueError:
+        return "地址无效"
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
 def _base_segments(base: str) -> list[str]:
     """Path segments of a base URL, empty pieces stripped (`…/v1/` -> ['v1'])."""
     return [s for s in urllib.parse.urlsplit((base or "").rstrip("/")).path.split("/")
@@ -258,7 +297,7 @@ def jev_request_url(base: str) -> str:
     settings window's 测试连接 — a third spelling of this rule is how `/v1/v1/…`
     comes back.
     """
-    b = (base or "").rstrip("/")
+    b = validate_endpoint(base) if base else ""
     if base_is_verbatim_action(b):
         return b
     return b + ("/systemone" if base_has_version_segment(b) else "/v1/systemone")
@@ -273,7 +312,7 @@ def _endpoint(base: str, api: str) -> str:
         https://open.bigmodel.cn/api/paas/v4 -> /v4/chat/completions
     So: if the base already ends in a version segment, append only the path.
     """
-    b = (base or "").rstrip("/")
+    b = validate_endpoint(base) if base else ""
     has_version = base_has_version_segment(b)
     if api == "anthropic":
         return b + ("/messages" if has_version else "/v1/messages")
@@ -375,75 +414,44 @@ EXTRA_BODY_PRESETS: tuple[tuple[str, str], ...] = (
     ("不发送额外参数", "{}"),
 )
 
-_DISABLED_EFFORTS = {"", "none", "off", "false", "disabled"}
-_LOW_EFFORTS = {"low", "minimal"}
+def _positive(value) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+class _Thinking(NamedTuple):
+    enabled: bool | None  # None means the provider chooses its default.
+    low: bool
+    budget: int
+
+
+def _thinking(extra) -> _Thinking:
+    opts = extra if isinstance(extra, dict) else {}
+    thinking = opts.get("thinking")
+    params = thinking if isinstance(thinking, dict) else {}
+    mode = str(params.get("type", "")).strip().lower()
+    reasoning = opts.get("reasoning")
+    reasoning = reasoning if isinstance(reasoning, dict) else {}
+    flags = (thinking, opts.get("enable_thinking"), reasoning.get("enabled"))
+    efforts = {v.strip().lower() for v in (opts.get("reasoning_effort"), reasoning.get("effort"))
+               if isinstance(v, str) and v.strip()}
+    budget = _positive(reasoning.get("max_tokens"))
+    if (any(v is False for v in flags) or mode in ("disabled", "none", "off")
+            or efforts & {"none", "off", "false", "disabled"}):
+        enabled = False
+    elif any(v is True for v in flags) or mode in ("enabled", "adaptive", "auto") or efforts or budget:
+        enabled = True
+    else:
+        enabled = None
+    return _Thinking(enabled, bool(efforts & {"low", "minimal"}),
+                     max(budget, _positive(params.get("budget_tokens"))))
 
 
 def is_thinking_disabled(extra: dict | None) -> bool:
-    """True when extra request params explicitly switch thinking/reasoning off."""
-    if not isinstance(extra, dict):
-        return False
-    thinking = extra.get("thinking")
-    if isinstance(thinking, dict):
-        if str(thinking.get("type", "")).strip().lower() in ("disabled", "none", "off"):
-            return True
-    elif thinking is False:
-        return True
-    if extra.get("enable_thinking") is False:
-        return True
-    effort = extra.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip().lower() in ("none", "off", "false", "disabled"):
-        return True
-    reasoning = extra.get("reasoning")
-    if isinstance(reasoning, dict):
-        if reasoning.get("enabled") is False:
-            return True
-        r_effort = reasoning.get("effort")
-        if isinstance(r_effort, str) and r_effort.strip().lower() in ("none", "off", "false", "disabled"):
-            return True
-    return False
+    return _thinking(extra).enabled is False
 
 
 def is_thinking_enabled(extra: dict | None) -> bool:
-    """True when extra request params explicitly turn thinking/reasoning on."""
-    if not isinstance(extra, dict) or is_thinking_disabled(extra):
-        return False
-    thinking = extra.get("thinking")
-    if isinstance(thinking, dict):
-        if str(thinking.get("type", "")).strip().lower() in ("enabled", "adaptive", "auto"):
-            return True
-    elif thinking is True:
-        return True
-    if extra.get("enable_thinking") is True:
-        return True
-    effort = extra.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip().lower() not in _DISABLED_EFFORTS:
-        return True
-    reasoning = extra.get("reasoning")
-    if isinstance(reasoning, dict):
-        if reasoning.get("enabled") is True:
-            return True
-        r_effort = reasoning.get("effort")
-        if isinstance(r_effort, str) and r_effort.strip().lower() not in _DISABLED_EFFORTS:
-            return True
-        r_max = reasoning.get("max_tokens")
-        if isinstance(r_max, int) and not isinstance(r_max, bool) and r_max > 0:
-            return True
-    return False
-
-
-def _is_low_thinking_effort(extra: dict | None) -> bool:
-    if not isinstance(extra, dict):
-        return False
-    effort = extra.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip().lower() in _LOW_EFFORTS:
-        return True
-    reasoning = extra.get("reasoning")
-    if isinstance(reasoning, dict):
-        r_effort = reasoning.get("effort")
-        if isinstance(r_effort, str) and r_effort.strip().lower() in _LOW_EFFORTS:
-            return True
-    return False
+    return _thinking(extra).enabled is True
 
 
 def model_defaults_to_thinking(model: str = "") -> bool:
@@ -465,29 +473,13 @@ def request_max_tokens(extra: dict | None, model: str = "",
     non-thinking 300-token cap starves even low-effort reasoning (`ThinkingOnlyError`).
     An explicit positive `max_tokens` inside `extra` always wins.
     """
-    if isinstance(extra, dict):
-        explicit = extra.get("max_tokens")
-        if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
-            return explicit
-    thinking_active = is_thinking_enabled(extra) or (
-        not is_thinking_disabled(extra) and model_defaults_to_thinking(model)
-    )
-    if not thinking_active:
+    if isinstance(extra, dict) and _positive(extra.get("max_tokens")):
+        return extra["max_tokens"]
+    policy = _thinking(extra)
+    if policy.enabled is False or (policy.enabled is None and not model_defaults_to_thinking(model)):
         return base_tokens
-    tier = THINKING_LOW_MAX_TOKENS if _is_low_thinking_effort(extra) else THINKING_MAX_TOKENS
-    budget = 0
-    if isinstance(extra, dict):
-        thinking = extra.get("thinking")
-        if isinstance(thinking, dict):
-            bt = thinking.get("budget_tokens")
-            if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0:
-                budget = bt
-        reasoning = extra.get("reasoning")
-        if isinstance(reasoning, dict):
-            rt = reasoning.get("max_tokens")
-            if isinstance(rt, int) and not isinstance(rt, bool) and rt > 0:
-                budget = max(budget, rt)
-    return max(tier, budget + base_tokens)
+    tier = THINKING_LOW_MAX_TOKENS if policy.low else THINKING_MAX_TOKENS
+    return max(tier, policy.budget + base_tokens)
 
 
 def build_request_body(model: str, messages: list[dict], extra: dict | None = None,
@@ -496,8 +488,11 @@ def build_request_body(model: str, messages: list[dict], extra: dict | None = No
     """Assemble the completion payload with thinking-aware token budget."""
     extra_dict = dict(extra) if isinstance(extra, dict) else {}
     body: dict = {"model": model, "temperature": temperature, "messages": messages}
-    if "max_completion_tokens" not in extra_dict:
-        body["max_tokens"] = request_max_tokens(extra_dict, model=model, base_tokens=base_tokens)
+    if _positive(extra_dict.get("max_completion_tokens")):
+        extra_dict.pop("max_tokens", None)
+    else:
+        extra_dict.pop("max_completion_tokens", None)
+        extra_dict["max_tokens"] = request_max_tokens(extra_dict, model=model, base_tokens=base_tokens)
     if api == "anthropic" and is_thinking_enabled(extra_dict) and "temperature" not in extra_dict:
         body.pop("temperature", None)
     body.update(extra_dict)
@@ -587,6 +582,7 @@ def credential_status() -> str:
     base, key, model, source, api = load_credentials()
     shape = ("Anthropic 格式 /v1/messages" if api == "anthropic"
              else "OpenAI 格式 /v1/chat/completions")
+    base = endpoint_origin(base)
     home = str(Path.home())
     if not key:
         return (f"❌ 未配置 API Key\n"
@@ -594,12 +590,12 @@ def credential_status() -> str:
                 f"   模型: {model}\n"
                 f"   {MISSING_HINT}")
     extra = _extra_params(base, model, source, api)
-    extra_line = f"\n   参数: {json.dumps(extra, ensure_ascii=False)}" if extra else ""
+    extra_line = f"\n   附加参数: {len(extra)} 项" if extra else ""
     return (f"✅ 凭据来源: {source.replace(home, '~')}\n"
             f"   端点: {base}\n"
             f"   接口: {shape}\n"
             f"   模型: {model}\n"
-            f"   Key : {key[:6]}…{key[-4:]}  ({len(key)} chars){extra_line}")
+            f"   Key : 已配置{extra_line}")
 
 
 class Generator:
@@ -608,13 +604,12 @@ class Generator:
         self.model_override = model
         self.api_override = api if api in ("openai", "anthropic") else None
         self.timeout = timeout
-        self._creds: tuple[str, str, str] | None = None
-        self._last_url = ""
+        self._creds = None
 
     def _creds_or_load(self):
         if self._creds is None:
-            base, key, model, _src, _api = load_credentials()
-            self._creds = (base, key, self.model_override or model)
+            base, key, model, source, api = load_credentials()
+            self._creds = (base, key, self.model_override or model, source, self.api_override or api)
         return self._creds
 
     def reload(self) -> None:
@@ -622,55 +617,37 @@ class Generator:
         self._creds = None
 
     def _call(self, prompt: str, on_delta=None) -> str:
-        """One completion. With `on_delta`, streams: each content fragment is passed to it
-        as it arrives, and the full text is still returned at the end (so the caller can
-        parse lines once, authoritatively, from the same string).
-
-        Streaming is OpenAI-shape only (`stream: true` + SSE) — that is what the DeepSeek /
-        SiliconFlow / vLLM tier speaks and where the latency win is. The Anthropic shape
-        keeps its one-shot request: `on_delta` is silently ignored there. If a gateway
-        accepts `stream: true` but answers with plain JSON anyway, the response is parsed
-        the old way — streaming degrades, it does not fail.
-        """
-        base, key, model, _src, api = load_credentials()
-        # the constructor's overrides win — without this the `model` argument was accepted
-        # and silently ignored, so the request went out with whatever the config named
-        if self.model_override:
-            model = self.model_override
-        if self.api_override:
-            api = self.api_override
-        # the "switch to this" example should be a model the configured endpoint actually
-        # serves: deepseek-chat on OpenAI-shaped providers, this app's non-thinking default
-        # (DEFAULT_MODEL) behind the Anthropic shape
-        alt = "glm-4-flash" if api == "anthropic" else "deepseek-chat"
+        """Collect one completion, also emitting early text when the provider supports it."""
+        base, key, model, source, api = self._creds_or_load()
+        url = _endpoint(base, api)
+        extra = _extra_params(base, model, source, api)
+        body = build_request_body(model, [{"role": "user", "content": prompt}], extra, api=api)
+        headers = {"content-type": "application/json"}
         if api == "anthropic":
-            url = _endpoint(base, "anthropic")
-            extra = _extra_params(base, model, _src, "anthropic")
-            body = build_request_body(
-                model, [{"role": "user", "content": prompt}], extra, api="anthropic")
-            headers = {"content-type": "application/json", "x-api-key": key,
-                       "anthropic-version": "2023-06-01"}
-            data = self._post(url, headers, body)
-            parts = data.get("content") or []
-            raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-            if not raw.strip():
-                # extended thinking returns its blocks next to the text blocks; text
-                # missing while thinking is present means the budget died mid-thought
-                thinking = "".join(p.get("thinking", "") for p in parts
-                                   if isinstance(p, dict))
-                if thinking.strip():
-                    raise ThinkingOnlyError(THINKING_ONLY_HINT.format(model=model, alt=alt))
+            headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+            parts = [p for p in self._post(url, headers, body).get("content") or [] if isinstance(p, dict)]
+            raw = "".join(p.get("text") or "" for p in parts)
+            if not raw.strip() and any((p.get("thinking") or "").strip() for p in parts):
+                raise ThinkingOnlyError(THINKING_ONLY_HINT.format(model=model, alt=DEFAULT_MODEL))
             return raw
 
-        url = _endpoint(base, "openai")
-        extra = _extra_params(base, model, _src, "openai")
-        body = build_request_body(
-            model, [{"role": "user", "content": prompt}], extra, api="openai")
-        headers = {"content-type": "application/json", "authorization": f"Bearer {key}"}
-        if on_delta is not None:
-            return self._stream_openai(url, headers, body, model, alt, on_delta)
-        data = self._post(url, headers, body)
-        return self._openai_json(data, model, alt)
+        headers["authorization"] = f"Bearer {key}"
+        if body.get("stream", on_delta is not None):
+            try:
+                data = _POOL.post_json(url, headers, {**body, "stream": True}, self.timeout,
+                                       on_stream=lambda response: self._stream_openai(response, on_delta, model))
+            except urllib.error.HTTPError as exc:
+                # Some otherwise compatible gateways explicitly reject the optional flag.
+                if exc.code not in (400, 422, 501):
+                    raise
+                reason = exc.read().lower()
+                if not re.search(rb'\bstream(?:ing)?\b', reason):  # “upstream” is unrelated
+                    raise
+                body.pop("stream", None)
+                data = self._post(url, headers, body)
+        else:
+            data = self._post(url, headers, body)
+        return self._openai_json(data, model, "deepseek-chat")
 
     @staticmethod
     def _openai_json(data: dict, model: str, alt: str) -> str:
@@ -689,55 +666,39 @@ class Generator:
                     raise ThinkingOnlyError(THINKING_ONLY_HINT.format(model=model, alt=alt))
         return content
 
-    def _stream_openai(self, url: str, headers: dict, body: dict,
-                       model: str, alt: str, on_delta) -> str:
-        """SSE variant of the OpenAI-shape call; returns the full content text.
-
-        The wire format is `data: {json}` lines ended by `data: [DONE]`, each carrying a
-        `delta` with the next fragment. Reasoning models send their thinking through the
-        same deltas (reasoning_content / reasoning) before any content, so a stream that
-        ends with thinking and no text is the same wrong-model case as the one-shot path
-        and raises the same error — nothing was shown yet, because nothing was emitted.
-        """
-        self._last_url = url
-        req = urllib.request.Request(
-            url, data=json.dumps({**body, "stream": True}).encode(), headers=headers)
-        content: list[str] = []
-        reasoning: list[str] = []
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            ctype = (r.headers.get("content-type") or "").lower()
-            if "event-stream" not in ctype:
-                # the gateway took `stream: true` but answered with one JSON document:
-                # parse it the ordinary way instead of failing
-                return self._openai_json(json.load(r), model, alt)
-            for raw_line in r:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue        # blank separators, "event:" lines, ": keep-alive"
-                payload = line[len("data:"):].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    evt = json.loads(payload)
-                except ValueError:
-                    continue        # a malformed keepalive must not kill the stream
-                for ch in evt.get("choices") or []:
-                    delta = ch.get("delta") or {}
-                    frag = delta.get("content") or ""
-                    if frag:
-                        content.append(frag)
-                        on_delta(frag)
-                    for field in ("reasoning_content", "reasoning"):
-                        v = delta.get(field)
-                        if isinstance(v, str) and v:
-                            reasoning.append(v)
+    @staticmethod
+    def _stream_openai(response, on_delta, model) -> dict:
+        """Produce the same first-choice shape as JSON without keeping the reasoning text."""
+        content = []
+        reasoned = False
+        for line in response:
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                break
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                continue
+            for choice in event.get("choices") or []:
+                if choice.get("index", 0) != 0:
+                    continue
+                delta = choice.get("delta") or choice.get("message") or {}
+                fragment = delta.get("content")
+                if fragment:
+                    content.append(fragment)
+                    if on_delta is not None:
+                        on_delta(fragment)
+                reasoned |= any(isinstance(delta.get(k), str) and delta[k].strip()
+                                for k in ("reasoning_content", "reasoning"))
         raw = "".join(content)
-        if not raw.strip() and "".join(reasoning).strip():
-            raise ThinkingOnlyError(THINKING_ONLY_HINT.format(model=model, alt=alt))
-        return raw
+        if reasoned and not raw.strip():
+            raise ThinkingOnlyError(THINKING_ONLY_HINT.format(model=model, alt="deepseek-chat"))
+        return {"choices": [{"message": {"content": raw}}]}
 
     def _post(self, url: str, headers: dict, body: dict) -> dict:
-        self._last_url = url
         return http_post_json(url, headers, body, self.timeout)
 
     @staticmethod
@@ -768,11 +729,12 @@ class Generator:
         # the last two sentences is usually not a reply to this one sentence in isolation.
         context_line = f"最近的对话：\n{context}\n\n" if context else ""
         intent_line = f"判断出的意图：{intent}\n" if intent else ""
+        count = styles.PER_TONE
         prompt = PROMPT_ONE.format(message=message, context_line=context_line,
                                    intent_line=intent_line,
-                                   n=styles.PER_TONE, tone=tone,
+                                   n=count, tone=tone,
                                    instruction=styles.PRESETS[tone],
-                                   variation=_variation_instruction(styles.PER_TONE))
+                                   variation=_variation_instruction(count))
         emitted = 0
         buf = ""                 # fragments since the last newline
 
@@ -782,7 +744,7 @@ class Generator:
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
                 for text in self._parse(line):
-                    if emitted < styles.PER_TONE:
+                    if emitted < count:
                         emitted += 1
                         on_line(text)
 
@@ -794,17 +756,12 @@ class Generator:
             return [], f"HTTP {e.code}：请检查模型服务设置"
         except Exception as e:
             return [], type(e).__name__
+        texts = self._parse(raw)[:count]
         if on_line is not None:
-            # Sync the callback with the authoritative parse. Two ways lines can be
-            # missing from what the stream emitted: the model often stops without a
-            # trailing newline (the last line sits in `buf`), and a gateway that fell
-            # back to one-shot JSON streams nothing at all. Either way the remaining
-            # lines go out here, so the panel shows them at this request's end rather
-            # than waiting for ranking.
-            for text in self._parse(raw)[emitted:styles.PER_TONE]:
-                emitted += 1
+            # JSON responses and the unterminated final line have no prior callback.
+            for text in texts[emitted:]:
                 on_line(text)
-        return self._parse(raw)[:styles.PER_TONE], ""
+        return texts, ""
 
     def generate(self, message: str, intent: str = "",
                  slot_tones: list[str] | None = None,
@@ -828,7 +785,8 @@ class Generator:
         active = [(i, t) for i, t in enumerate(slots) if t in styles.PRESETS]
         if not active:
             return {"groups": [], "error": "没有选择任何话术", "elapsed_s": 0.0}
-        if not self._creds_or_load()[1]:
+        _, key, model, _, _ = self._creds_or_load()
+        if not key:
             return {"groups": [], "error": MISSING_HINT, "elapsed_s": 0.0}
 
         t0 = time.perf_counter()
@@ -850,7 +808,6 @@ class Generator:
                     texts, err = [], type(e).__name__
                 groups.append({"slot": i, "tone": tone, "texts": texts, "error": err})
 
-        _base, _key, model = self._creds_or_load()
         # when nothing came back from any tone, the per-group reasons are the only
         # diagnosis there is — lift them to the top level so the panel shows e.g.
         # "思考型 deepseek-v4-pro：…" instead of hud's generic 「空结果」 fallback

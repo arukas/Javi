@@ -403,6 +403,20 @@ class FillTests(unittest.TestCase):
         self.assertTrue(ok)
         setter.assert_called_once_with(self.editor, '草稿你好')
 
+    def test_draft_loss_and_unrelated_edits_never_count_as_an_append(self):
+        for draft in ('旧稿', '已有🙂', '收到', '草稿\n'):
+            for actual in ('', '收到', '另一份收到', '收到收到收到', '插入' + draft + '收到'):
+                if actual == draft:  # no change is covered by test_readback_needs_change_not_substring
+                    continue
+                with self.subTest(draft=draft, actual=actual):
+                    self.editor.value = draft
+                    result, setter, typer = self._fill('收到', landed=actual)
+                    self.assertEqual(result, (False, ax_app.fill.REASON_NOT_VERIFIED))
+                    setter.assert_called_once_with(self.editor, draft + '收到')
+                    typer.assert_not_called()
+                    self.assertIsNone(ax_app._LAST_FILL)
+        self.assertTrue(ax_app._landed('Ａ\n', 'A 收到\n', '收到'))
+
     def test_falls_back_to_typing_when_ax_write_does_not_land(self):
         (ok, reason), setter, typer = self._fill('你好', set_ok=True, landed='\n', typed=(True, '已填入（键盘输入，未发送）'))
         self.assertEqual((ok, reason), (True, '已填入（键盘输入，未发送）'))

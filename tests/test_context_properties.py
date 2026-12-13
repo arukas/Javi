@@ -151,15 +151,17 @@ class ContextProperties(TestCase):
         text, _, tones, epoch = req
         for other in [('另一条', tones, epoch), (text, ('别的话术',), epoch), (text, tones, epoch-1)]:
             h._pregen_req, h._pregen_running = req, other
-            with patch('time.sleep', side_effect=AssertionError('waited for unrelated generation')):
+            with patch.object(h._pregen_ready, 'wait', side_effect=AssertionError('waited for unrelated generation')), \
+                    patch('time.sleep', side_effect=AssertionError('polled unrelated generation')):
                 self.assertIsNone(h._take_pregen(text, tones)[0])
             self.assertIsNone(h._pregen_req)
         h._pregen_running = (text, tones, epoch)
         gen = {'groups': []}
-        def finish(_):
+        def finish():
             h._pregen_result = (text, tones, gen, epoch)
             h._pregen_running = None
-        with patch('time.sleep', side_effect=finish) as waits:
+        with patch.object(h._pregen_ready, 'wait', side_effect=finish) as waits, \
+                patch('time.sleep', side_effect=AssertionError('polled matching generation')):
             self.assertIs(h._take_pregen(text, tones)[0], gen)
         waits.assert_called_once()
         self.assertIsNone(h._take_pregen(text, tones)[0])

@@ -345,7 +345,7 @@ def _download_progress(report, min_interval=0.5):
             if done < self.total and time.monotonic() - self._last_report < self._min_interval:
                 return
             self._last_report = time.monotonic()
-            report(f"下载判断模型 {int(done / self.total * 100)}% · "
+            report(f"下载判断模型 {int(done * 100 // self.total)}% · "
                    f"{done / 1e9:.1f}/{self.total / 1e9:.1f} GB")
 
         def update(self, n=1):
@@ -623,29 +623,26 @@ class FallbackJudge:
         except (LowMemoryError, ModelNotDownloadedError) as e:
             raise CloudJudgeError(self.reason, str(e)) from e
 
-    def judge(self, message: str, context: str | None = None) -> dict:
+    def _dispatch(self, method, *args, context):
         if self._cloud_due():
             try:
-                out = self.primary.judge(message, context)
-                self.fell_back = False        # recovered: stop paying for the local path
-                self.reason = ""
-                return out
-            except Exception as e:
-                self._note_failure(e)
-        out = self._local_or_raise("judge", message, context=context)
-        out["backend"] = f"local (Jev 不可用: {self.reason})"
-        return out
-
-    def rank_candidates(self, message: str, intent: str, candidates: list[str], context: str | None = None) -> list[dict]:
-        if self._cloud_due():
-            try:
-                out = self.primary.rank_candidates(message, intent, candidates, context)
+                result = getattr(self.primary, method)(*args, context)
+            except Exception as exc:
+                self._note_failure(exc)
+            else:
                 self.fell_back = False
                 self.reason = ""
-                return out
-            except Exception as e:
-                self._note_failure(e)
-        return self._local_or_raise("rank_candidates", message, intent, candidates, context=context)
+                return result
+        result = self._local_or_raise(method, *args, context=context)
+        if method == "judge":
+            result["backend"] = f"local (Jev 不可用: {self.reason})"
+        return result
+
+    def judge(self, message: str, context: str | None = None) -> dict:
+        return self._dispatch("judge", message, context=context)
+
+    def rank_candidates(self, message: str, intent: str, candidates: list[str], context: str | None = None) -> list[dict]:
+        return self._dispatch("rank_candidates", message, intent, candidates, context=context)
 
     def warm(self) -> None:
         return None

@@ -24,39 +24,50 @@ PALETTE = ui_style.PALETTE
 
 class SettingsController(NSObject):
     @objc.python_method
+    def _set_document(self, text):
+        values = userconfig.parse_env(text)
+        self.original, self.file_values = text, values
+        return values
+
+    @objc.python_method
+    def _load_document(self):
+        return self._set_document(config.read_document(self.path))
+
+    @objc.python_method
+    def _save_document(self, changes):
+        self._set_document(config.write_settings(self.path, self.original, changes))
+
+    @objc.python_method
+    def _populate_provider_field(self, prefix, name, field):
+        key = f"{prefix}_{name}"
+        base_url, model = config.DEFAULTS[prefix]
+        defaults = {"BASE_URL": base_url, "MODEL": model, "API_KEY": ""}
+        value = self.file_values.get(key, defaults[name])
+        if name == "API_KEY":
+            expression = "$(" in value or "`" in value
+            if expression:
+                value = ""
+            field.setToolTip_("此密钥由 shell 表达式提供；留空保留原行，输入新密钥才会替换。"
+                              if expression else None)
+            field.setPlaceholderString_("由 shell 表达式提供：留空保留原行，输入新密钥才替换"
+                                        if expression else "仅显示此文件中的密钥；不会复制环境变量中的密钥")
+        field.setStringValue_(value)
+        self.initial[key] = value
+        if name == "MODEL":
+            self.set_models(field, [])
+
+    @objc.python_method
     def build(self, hud=None):
         self.hud = hud
         self.path = userconfig.env_files()[0]
-        self.original = config.read_document(self.path)
-        values = userconfig.parse_env_file(self.path)
-        self.file_values = values
+        values = self._load_document()
         self.initial = {}
         self.fields = {}
         self.source_badges = {}
         self.controls = []
         self.busy = False
-        self.window = A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, 760, 700),
-            A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable,
-            A.NSBackingStoreBuffered, False)
-        self.window.setAppearance_(A.NSAppearance.appearanceNamed_(A.NSAppearanceNameAqua))
-        self.window.setTitle_("设置 · 模型与会话上下文")
-        self.window.setOpaque_(False)
-        self.window.setBackgroundColor_(A.NSColor.clearColor())
-        self.window.setHasShadow_(True)
-        # The HUD and OCR overlay float above normal windows; settings must sit above both.
-        self.window.setLevel_(A.NSFloatingWindowLevel + 1)
-        self.window.setReleasedWhenClosed_(False)
-        self.window.setDelegate_(self)
-        view = A.NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, 760, 700))
-        view.setMaterial_(getattr(
-            A, "NSVisualEffectMaterialSidebar",
-            getattr(A, "NSVisualEffectMaterialLight", 1)))
-        view.setBlendingMode_(A.NSVisualEffectBlendingModeBehindWindow)
-        view.setState_(A.NSVisualEffectStateActive)
-        view.setWantsLayer_(True)
-        view.layer().setBackgroundColor_(PALETTE["bg"].CGColor())
-        self.window.setContentView_(view)
+        self.window, view = ui_style.make_floating_window(
+            self, "设置 · 模型与会话上下文", 760, 700)
 
         title = self.label(view, "模型与会话设置", 24, 650, 710, 28, 22)
         title.setFont_(A.NSFont.boldSystemFontOfSize_(22))
@@ -98,26 +109,15 @@ class SettingsController(NSObject):
                 row_label.setFont_(A.NSFont.boldSystemFontOfSize_(11))
                 cls = A.NSSecureTextField if name == "API_KEY" else A.NSComboBox if name == "MODEL" else A.NSTextField
                 field = cls.alloc().initWithFrame_(NSMakeRect(112, y, 552, 30))
-                default = "" if name == "API_KEY" else config.DEFAULTS[prefix][name == "MODEL"]
-                value = values.get(f"{prefix}_{name}", default)
-                if name == "API_KEY" and ("$(" in value or "`" in value):
-                    value = ""  # Do not evaluate or rewrite shell/keychain expressions.
-                    field.setToolTip_("此密钥由 shell 表达式提供；留空保留原行，输入新密钥才会替换。")
-                field.setStringValue_(value)
+                self._populate_provider_field(prefix, name, field)
                 self.style_field(field)
                 field.setDelegate_(self)
                 field.setAccessibilityLabel_(title + " " + label)
-                if name == "API_KEY":
-                    field.setPlaceholderString_("由 shell 表达式提供：留空保留原行，输入新密钥才替换"
-                                               if "$(" in values.get(f"{prefix}_{name}", "") or "`" in values.get(f"{prefix}_{name}", "")
-                                               else "仅显示此文件中的密钥；不会复制环境变量中的密钥")
                 if name == "MODEL":
-                    self.set_models(field, [])
                     field.setCompletes_(False)
                     field.setPlaceholderString_("获取模型列表后选择，或手动填写模型名称")
                 panel.addSubview_(field)
                 fields[name] = field
-                self.initial[f"{prefix}_{name}"] = value
                 self.controls.append(field)
             self.fields[prefix] = fields
             if prefix == "OPENAI":
@@ -301,7 +301,6 @@ class SettingsController(NSObject):
         self.label(panel, "新会话默认使用以下槽位；在悬浮窗切换话术会自动按每个聊天单独记忆（对应 JEV_DEFAULT_TONES）。",
                    26, 292, 638, 18, 11, PALETTE["muted"])
         default_env_locked = userconfig.source_of(styles.DEFAULT_SLOTS_VAR) == "环境变量"
-        current_defaults = styles.default_slots()
         self.default_tone_pickers = []
         for slot in range(styles.MAX_SLOTS):
             x = 26 + slot * 218
@@ -316,7 +315,6 @@ class SettingsController(NSObject):
                 pop.setToolTip_("由启动环境变量 JEV_DEFAULT_TONES 控制；修改环境变量后重启。")
             panel.addSubview_(pop)
             self.default_tone_pickers.append(pop)
-        self.initial[styles.DEFAULT_SLOTS_VAR] = styles.format_default_slots(current_defaults)
 
         title = self.label(panel, "话术提示词（全局）", 18, 210, 132, 22, 13)
         title.setFont_(A.NSFont.boldSystemFontOfSize_(13))
@@ -339,11 +337,7 @@ class SettingsController(NSObject):
                    18, 8, 650, 18, 10, PALETTE["muted"])
 
         self.tone_env_locked = userconfig.source_of(styles.CUSTOM_VAR) == "环境变量"
-        self.tone_prompt_initial = dict(styles.PRESETS)
-        self.tone_prompt_drafts = dict(styles.PRESETS)
-        self.tone_prompt_selected = ""
-        self._refresh_tone_pickers(selected=current_defaults[0] if current_defaults[0] in self.tone_prompt_drafts else None,
-                                   default_slots=current_defaults)
+        self._load_tones()
         if self.tone_env_locked:
             self.tone_prompt_editor.setEditable_(False)
             self.tone_prompt_editor.setToolTip_("由启动环境变量 JEV_TONES 控制；修改环境变量后重启。")
@@ -351,6 +345,16 @@ class SettingsController(NSObject):
             self.tone_add_btn.setEnabled_(False)
         item.setView_(panel)
         self.tabs.addTabViewItem_(item)
+
+    @objc.python_method
+    def _load_tones(self):
+        # Prompt editing and default slot selection have independent environment locks.
+        defaults = styles.default_slots()
+        self.initial[styles.DEFAULT_SLOTS_VAR] = styles.format_default_slots(defaults)
+        self.tone_prompt_initial = dict(styles.PRESETS)
+        self.tone_prompt_drafts = self.tone_prompt_initial.copy()
+        selected = getattr(self, "tone_prompt_selected", defaults[0])
+        self._refresh_tone_pickers(selected=selected, default_slots=defaults)
 
     @objc.python_method
     def _sync_tone_prompt_draft(self):
@@ -666,18 +670,10 @@ class SettingsController(NSObject):
         """Sync Settings form fields with the latest env file on disk."""
         from apps import registry
         import chat_context
-        self.original = config.read_document(self.path)
-        values = userconfig.parse_env_file(self.path)
-        self.file_values = values
+        values = self._load_document()
         for prefix in config.PREFIXES:
             for name in config.FIELDS:
-                field = self.fields[prefix][name]
-                default = "" if name == "API_KEY" else config.DEFAULTS[prefix][name == "MODEL"]
-                value = values.get(f"{prefix}_{name}", default)
-                if name == "API_KEY" and ("$(" in value or "`" in value):
-                    value = ""
-                field.setStringValue_(value)
-                self.initial[f"{prefix}_{name}"] = value
+                self._populate_provider_field(prefix, name, self.fields[prefix][name])
         if hasattr(self, "openai_extra_body") and not getattr(self, "openai_extra_env_locked", False):
             extra_val = values.get("OPENAI_EXTRA_BODY", "").strip()
             self.openai_extra_body.setStringValue_(extra_val)
@@ -697,14 +693,8 @@ class SettingsController(NSObject):
                 count = 20
             self.context_count.setStringValue_(str(count))
             self.initial["JEV_CONTEXT_MESSAGES"] = str(count)
-        if hasattr(self, "tone_prompt_drafts") and not getattr(self, "tone_env_locked", False):
-            self.tone_prompt_initial = dict(styles.PRESETS)
-            self.tone_prompt_drafts = dict(styles.PRESETS)
-            defaults = styles.default_slots()
-            self.initial[styles.DEFAULT_SLOTS_VAR] = styles.format_default_slots(defaults)
-            self._refresh_tone_pickers(
-                selected=getattr(self, "tone_prompt_selected", None),
-                default_slots=defaults)
+        if hasattr(self, "tone_prompt_drafts"):
+            self._load_tones()
         if hasattr(self, "app_switches"):
             enabled_apps = set(registry.enabled_app_keys())
             for key, btn in self.app_switches.items():
@@ -717,12 +707,15 @@ class SettingsController(NSObject):
     @objc.python_method
     def on_runtime_config_reloaded(self, summary=None):
         """Called on main thread after HUD finishes a background config reload."""
-        self.refresh_source_banners()
-        self.refresh_offline_section()
-        if not self.busy and not self.changed():
-            self._reload_form_from_disk()
-            if summary and summary.get("reason") == "auto":
-                self.set_status(f"检测到外部配置变更，已在后台自动刷新（{summary['model']}）。", "success")
+        if self.busy or self.changed():
+            self.refresh_source_banners()
+            self.refresh_offline_section()
+            return
+        self._reload_form_from_disk()
+        if summary and summary.get("reason") == "auto":
+            model = summary.get("model")
+            detail = f"（{model}）" if model else ""
+            self.set_status(f"检测到外部配置变更，已在后台自动刷新{detail}。", "success")
 
     def reloadConfig_(self, sender):
         if self.busy:
@@ -857,15 +850,13 @@ class SettingsController(NSObject):
         if alert.runModal() != A.NSAlertFirstButtonReturn:
             return
         try:
-            self.original = config.write_settings(self.path, self.original,
-                                                  {"JUDGE_BACKEND": "local"})
+            self._save_document({"JUDGE_BACKEND": "local"})
         except ValueError as e:
             self.set_status(str(e), "error")
             return
         except OSError:
             self.set_status("保存失败：请检查文件权限及可用磁盘空间。", "error")
             return
-        self.file_values["JUDGE_BACKEND"] = "local"
         if self.hud is not None:
             self.hud._config_stamp = userconfig.config_stamp()
         if self.hud and hasattr(self.hud, "_start_config_reload"):
@@ -982,24 +973,23 @@ class SettingsController(NSObject):
             if not self._context_error:
                 self.set_status("没有需要保存的修改。")
             return
-        # Persist missing displayed defaults for edited services, but keep untouched key lines.
-        for prefix in config.PREFIXES:
-            provider_keys = {f"{prefix}_{f}" for f in config.FIELDS}
-            if any(k in provider_keys for k in changes):
-                changes.update({f"{prefix}_{k}": v for k, v in self.values(prefix).items()
-                                if k != "API_KEY" and f"{prefix}_{k}" not in self.file_values})
         try:
             for prefix in config.PREFIXES:
-                provider_keys = {f"{prefix}_{f}" for f in config.FIELDS}
-                if any(k in provider_keys for k in changes):
-                    vals = self.values(prefix)
-                    if vals["API_KEY"] and (not vals["BASE_URL"].strip() or not vals["MODEL"].strip()):
-                        raise ValueError("填写密钥后，请同时填写该服务的地址和模型。")
+                if not any(f"{prefix}_{field}" in changes for field in config.FIELDS):
+                    continue
+                vals = self.values(prefix)
+                if vals["API_KEY"] and (not vals["BASE_URL"].strip() or not vals["MODEL"].strip()):
+                    raise ValueError("填写密钥后，请同时填写该服务的地址和模型。")
+                # Save displayed defaults only for edited services. Keep untouched key lines.
+                for field in ("BASE_URL", "MODEL"):
+                    key = f"{prefix}_{field}"
+                    if key not in self.file_values:
+                        changes[key] = vals[field]
             for key, value in changes.items():
                 if key.endswith("_BASE_URL") and value:
                     config.validate_endpoint(value)
             if changes:
-                self.original = config.write_settings(self.path, self.original, changes)
+                self._save_document(changes)
         except ValueError as e:
             self.set_status(str(e), "error")
             return
@@ -1007,7 +997,6 @@ class SettingsController(NSObject):
             self.set_status("保存失败：请检查文件权限及可用磁盘空间。", "error")
             return
         self.initial.update({k: v for k, v in changes.items() if k in self.initial})
-        self.file_values.update(changes)
         context_changes = {k: v for k, v in changes.items() if k in ("JEV_HISTORY", "JEV_CONTEXT_MESSAGES")}
         tone_changes = {k: v for k, v in changes.items() if k in (styles.DEFAULT_SLOTS_VAR, styles.CUSTOM_VAR)}
         app_change = changes.get("JEV_ENABLED_APPS")
@@ -1019,12 +1008,7 @@ class SettingsController(NSObject):
             userconfig.session_override("JEV_ENABLED_APPS", app_change)
         if tone_changes:
             styles.reload()
-            self.tone_prompt_initial = dict(styles.PRESETS)
-            self.tone_prompt_drafts = dict(styles.PRESETS)
-            self.initial[styles.DEFAULT_SLOTS_VAR] = styles.format_default_slots(styles.default_slots())
-            self._refresh_tone_pickers(
-                selected=getattr(self, "tone_prompt_selected", None),
-                default_slots=styles.default_slots())
+            self._load_tones()
             if self.hud and hasattr(self.hud, "configure_tones"):
                 self.hud.configure_tones()
         if context_changes and self.hud:

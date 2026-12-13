@@ -61,8 +61,37 @@ cmp PRIVACY.md "$app/Resources/app/PRIVACY.md"
 (cd dist && shasum -a 256 -c SHA256SUMS)
 cmp dist/javi-macos-v*.zip dist/javi-macos-latest.zip
 
+# Each damaged artifact must fail independently. Only mutate the disposable unpack.
+check_unpacked() {
+    ./packaging/check_bundle.sh "$area/unpack/Javi.app" "$(cat .python-version)" > "$area/check.log" 2>&1
+}
+check_unpacked
+for member in MacOS/javi Info.plist Resources/launcher.zsh \
+        Resources/app/{src/hud.py,pyproject.toml,uv.lock,packaging/bootstrap_uv.sh,.python-version,LICENSE,NOTICE,PRIVACY.md}; do
+    mv "$app/$member" "$area/saved-member"
+    if check_unpacked; then echo "Accepted missing $member" >&2; exit 1; fi
+    mv "$area/saved-member" "$app/$member"
+done
+for member in Resources/app/{src/hud.py,pyproject.toml,uv.lock,LICENSE,NOTICE,PRIVACY.md}; do
+    mv "$app/$member" "$area/saved-member"
+    touch "$app/$member"
+    if check_unpacked; then echo "Accepted empty $member" >&2; exit 1; fi
+    mv -f "$area/saved-member" "$app/$member"
+done
+check_unpacked
+echo 'Rejected 11 missing and 6 empty bundle members.'
+
 # Exercise a web release, an interrupted upload and a redelivered event on the built bundle.
 printf '#!/bin/sh\nexit 0\n' > packaging/build_app.sh
+# A reviewed version note takes precedence over generated commit summaries.
+if [[ -s "$root/docs/release-notes-$tag.md" ]]; then
+    mkdir -p docs
+    cp "$root/docs/release-notes-$tag.md" docs/
+    rc=0
+    ./packaging/release.sh --target "$short" --publish > "$area/notes.log" 2>&1 || rc=$?
+    [[ $rc = 47 ]]
+    cmp "$root/docs/release-notes-$tag.md" "$area/notes"
+fi
 export GITHUB_EVENT_NAME=release
 versioned="javi-macos-$tag.zip"
 stable="javi-macos-latest.zip"

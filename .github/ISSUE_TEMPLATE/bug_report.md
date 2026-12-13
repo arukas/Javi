@@ -16,10 +16,10 @@ labels: bug
 ## 日志
 
 ```bash
-tail -40 ~/Library/Logs/jev-jarvis.log
+tail -40 ~/Library/Logs/javi.log
 ```
 
-贴出输出（分阶段耗时会写在这里，一眼能看出卡在哪段）。日志**不含消息正文和候选文字**，可以放心贴。
+请删去个人信息和服务地址，只贴与问题有关的耗时和错误类型。
 
 ## 环境
 

@@ -115,6 +115,22 @@ class DownloadTests(unittest.TestCase):
         return SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=Mock(return_value=tok)),
                                AutoModelForCausalLM=SimpleNamespace(from_pretrained=loader))
 
+    def test_cached_load_uses_device_precision_and_low_memory_mode(self):
+        for device, expected in (('mps', 'float16'), ('cpu', 'float32')):
+            j = self.local()
+            j.device, j.torch.float16 = device, 'float16'
+            loader = Mock()
+            with self.subTest(device=device), patch.dict(sys.modules, transformers=self.fake_transformers(loader)), \
+                    patch('judge.low_memory_reason', return_value=None), \
+                    patch('judge.download_block_reason', return_value=None), \
+                    patch('judge.resolve_load_source', return_value=('fixture', True)):
+                j._load()
+                options = loader.call_args.kwargs
+                self.assertEqual(options['dtype'], expected)
+                self.assertTrue(options['local_files_only'])
+                self.assertTrue(options['low_cpu_mem_usage'])
+                loader.return_value.to.assert_called_once_with(device)
+
     def test_cache_hit_has_no_download_and_loads_once(self):
         j = self.local()
         observed = []

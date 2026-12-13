@@ -373,7 +373,7 @@ def fill_text(text: str, target=None) -> tuple[bool, str]:
         # read it back: a write that reports success but never appears is exactly the silent
         # failure this mechanism replaced, so it is never assumed away
         landed = _ax_value(box)
-        if landed is None or not landed.endswith(text):
+        if landed != current + text:
             return False, REASON_NOT_VERIFIED
         _LAST_FILL = (text, landed, time.monotonic())
         return True, "已填入"

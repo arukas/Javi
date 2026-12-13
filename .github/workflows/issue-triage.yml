@@ -1,6 +1,3 @@
-# Issue 自动 triage：每小时巡检 open issue，按两个模板补标题前缀/正文小节、
-# 按 CONTRIBUTING「Issue 标签约定」补类型与 area/* 标签。规则与幂等设计见
-# ci/issue_triage.py 顶部注释；贡献者侧的说明在 CONTRIBUTING.md「Issue 标签约定」。
 name: Issue Triage
 
 on:
